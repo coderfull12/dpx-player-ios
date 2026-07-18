@@ -116,27 +116,30 @@ export function useTVWake({ enabled, onWake }) {
   });
 }
 
-export function useTVSeekControl({ enabled, onSeekBy, onTogglePlay, stepSec = 10, bigStepSec = 30 }) {
-  const handler = useRef({ enabled, onSeekBy, onTogglePlay, stepSec, bigStepSec });
-  handler.current = { enabled, onSeekBy, onTogglePlay, stepSec, bigStepSec };
+/**
+ * Dedicated MEDIA keys only (rewind / fast-forward / play-pause buttons that
+ * some remotes have). Deliberately does NOT touch left/right/select anymore:
+ * VOD seeking is now done with real focusable ⏪/⏩ buttons (native D-pad
+ * focus + OK press — the one mechanism proven to work on every box), because
+ * the previous event-based left/right seeking depended on TVEventHandler key
+ * events that some Android TV devices simply never deliver. Media keys don't
+ * conflict with focus navigation, so they can stay armed the whole time as a
+ * bonus for remotes that have them.
+ */
+export function useTVMediaKeys({ enabled, onSeekBy, onTogglePlay, bigStepSec = 30 }) {
+  const handler = useRef({ enabled, onSeekBy, onTogglePlay, bigStepSec });
+  handler.current = { enabled, onSeekBy, onTogglePlay, bigStepSec };
 
   useTVEventHandler((evt) => {
     const h = handler.current;
     if (!IS_TV || !h.enabled) return;
     const { isDown, isUp } = keyAction(evt);
     switch (evt?.eventType) {
-      // DOWN stream: fires once per tap AND auto-repeats while held — a tap
-      // steps once, a hold streams steps continuously (hold-to-seek).
-      case 'left': if (isDown) h.onSeekBy(-h.stepSec); break;
-      case 'right': if (isDown) h.onSeekBy(h.stepSec); break;
+      // DOWN stream auto-repeats while held — hold-to-seek on these keys.
       case 'rewind': if (isDown) h.onSeekBy(-h.bigStepSec); break;
       case 'fastForward': if (isDown) h.onSeekBy(h.bigStepSec); break;
-      // UP edge only: exactly one toggle per press — acting on both edges ran
-      // togglePlay twice per OK press ("the player pauses by itself").
-      case 'select':
-      case 'playPause':
-        if (isUp) h.onTogglePlay();
-        break;
+      // UP edge only: exactly one toggle per press.
+      case 'playPause': if (isUp) h.onTogglePlay(); break;
       default: break;
     }
   });

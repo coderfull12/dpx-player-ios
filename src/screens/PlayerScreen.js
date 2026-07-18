@@ -4,7 +4,7 @@ import { useVideoPlayer, VideoView } from 'expo-video';
 import { COLORS, USER_AGENT } from '../config';
 import { useI18n } from '../i18n';
 import * as Store from '../store';
-import { IS_TV, useTVSeekControl, useTVWake } from '../tv';
+import { IS_TV, useTVMediaKeys, useTVWake } from '../tv';
 import TVFocusable from '../components/TVFocusable';
 import { getSubtitleStyle, setSubtitleStyle, SIZE_OPTS, BG_OPTS } from '../subtitleStyle';
 
@@ -52,7 +52,6 @@ export default function PlayerScreen({ route, navigation }) {
   const [subStylePanel, setSubStylePanel] = useState(false); // separate from trackPanel — its own button
   const [res, setRes] = useState(null); // { w, h } — for the quality badge
   const [fit, setFit] = useState('fill'); // default Stretch | 'contain' (Original) | 'cover' (Fill)
-  const [seekFocused, setSeekFocused] = useState(false); // TV: is the seek row the focused element?
   // Bumped on EVERY user interaction so the auto-hide effect re-runs and
   // restarts its countdown. setShowControls(true) alone can't do that while
   // the controls are already visible (same value → no re-render → the old
@@ -149,11 +148,7 @@ export default function PlayerScreen({ route, navigation }) {
 
   useEffect(() => {
     clearTimeout(hideTimer.current);
-    // Hiding must also clear seekFocused: the focused seek row unmounts
-    // WITHOUT firing onBlur, so the flag went stale-true and the seek hook
-    // stayed armed while nothing was on screen — that's why OK kept toggling
-    // play/pause invisibly after the controls disappeared.
-    if (showControls && !trackPanel && !subStylePanel) hideTimer.current = setTimeout(() => { setShowControls(false); setSeekFocused(false); }, AUTO_HIDE_MS);
+    if (showControls && !trackPanel && !subStylePanel) hideTimer.current = setTimeout(() => setShowControls(false), AUTO_HIDE_MS);
     return () => clearTimeout(hideTimer.current);
     // uiTick makes every bumpControls() restart the countdown — the hide
     // timer always measures 8s from the LAST interaction, never the first.
@@ -244,13 +239,13 @@ export default function PlayerScreen({ route, navigation }) {
       }
     }, 450);
   }
-  // showControls in the gate: the hook must disarm the instant the controls
-  // hide, even if seekFocused somehow lingers — a hidden UI must never
-  // consume remote presses.
-  useTVSeekControl({ enabled: seekFocused && showControls && !isLive, onSeekBy: seekBy, onTogglePlay: togglePlay });
-  // While the controls are hidden, ANY key brings them back (and does
-  // nothing else). The seek row re-grabs focus on remount via
-  // hasTVPreferredFocus, so the very next press already seeks.
+  // Dedicated media keys (⏪/⏩/⏯ buttons on remotes that have them) — these
+  // never conflict with D-pad focus navigation, so they stay armed always.
+  useTVMediaKeys({ enabled: !isLive && !error, onSeekBy: seekBy, onTogglePlay: togglePlay });
+  // While the controls are hidden, ANY key brings them back on boxes whose
+  // TVEventHandler delivers key events. Boxes that don't are covered by the
+  // invisible focusable wake layer rendered below — OK on it is a plain
+  // native press, which works on every device.
   useTVWake({ enabled: IS_TV && !showControls && !error && !trackPanel && !subStylePanel, onWake: bumpControls });
 
   const shownFrac = scrubFrac !== null ? scrubFrac : (duration ? Math.min(1, currentTime / duration) : 0);
@@ -271,6 +266,22 @@ export default function PlayerScreen({ route, navigation }) {
         focusable={false}
         isTVSelectable={false}
       />
+
+      {/* TV wake layer — mounted ONLY while the controls are hidden. With the
+          controls unmounted there'd be nothing focusable left, so remote
+          presses went nowhere ("app looks frozen"). This invisible layer takes
+          focus and OK on it is a plain native press that shows the controls —
+          works on every box, no TVEventHandler needed. It unmounts as soon as
+          the controls appear, so it can never steal focus from real buttons. */}
+      {IS_TV && !showControls && !error && !trackPanel && !subStylePanel ? (
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={bumpControls}
+          hasTVPreferredFocus
+          focusable
+          isTVSelectable
+        />
+      ) : null}
 
       {loading && !error ? (
         <View style={[styles.center, { width: winW, height: winH }]} pointerEvents="none">
@@ -294,64 +305,58 @@ export default function PlayerScreen({ route, navigation }) {
           </View>
 
           {/* Bottom controls — seek bar for VOD, never for live.
-              Phone: drag/tap the bar. TV: focus the bar, then use LEFT/RIGHT
-              on the remote to nudge (the bar can't be "dragged" by a D-pad). */}
+              The bar itself is touch-only (drag/tap on phone; on TV it's a
+              pure progress display). TV seeking is done with the focusable
+              ⏪/⏩ buttons below: native D-pad focus + OK press works on every
+              Android TV box, unlike TVEventHandler key events, which some
+              devices never deliver — that's why "focus the bar and press
+              LEFT/RIGHT" could never work on those boxes. */}
           <View style={styles.bottomBar}>
             {!isLive ? (
-              IS_TV ? (
-                // Seek bar takes INITIAL focus (hasTVPreferredFocus) so LEFT/
-                // RIGHT seeks the moment controls appear, instead of the D-pad
-                // being stuck moving between the play/audio/subs buttons.
-                // DOWN moves to those buttons; UP comes back here. No onPress:
-                // OK is handled by the seek hook's 'select' below, so it
-                // toggles play exactly once (onPress here would double-fire it).
-                <TVFocusable
-                  style={styles.seekRow}
-                  focusStyle={styles.seekRowFocused}
-                  onFocus={() => setSeekFocused(true)}
-                  onBlur={() => setSeekFocused(false)}
-                  hasTVPreferredFocus
+              <View style={styles.seekRow}>
+                <Text style={styles.timeText}>{fmtTime(shownTime)}</Text>
+                <View
+                  style={styles.seekTouch}
+                  onLayout={(e) => { barW.current = e.nativeEvent.layout.width; }}
+                  onStartShouldSetResponder={() => true}
+                  onMoveShouldSetResponder={() => true}
+                  onResponderGrant={onSeekStart}
+                  onResponderMove={onSeekMove}
+                  onResponderRelease={onSeekEnd}
+                  onResponderTerminate={onSeekEnd}
                 >
-                  <Text style={[styles.timeText, seekFocused && styles.timeTextFocused]}>{fmtTime(shownTime)}</Text>
-                  <View style={styles.seekTouch}>
-                    <View style={[styles.seekTrack, seekFocused && styles.seekTrackFocused]}>
-                      <View style={[styles.seekFill, { width: `${shownFrac * 100}%` }]} />
-                    </View>
-                    <View style={[styles.seekKnob, seekFocused && styles.seekKnobFocused, { left: `${shownFrac * 100}%` }]} />
+                  <View style={styles.seekTrack}>
+                    <View style={[styles.seekFill, { width: `${shownFrac * 100}%` }]} />
                   </View>
-                  <Text style={styles.timeText}>{fmtTime(duration)}</Text>
-                </TVFocusable>
-              ) : (
-                <View style={styles.seekRow}>
-                  <Text style={styles.timeText}>{fmtTime(shownTime)}</Text>
-                  <View
-                    style={styles.seekTouch}
-                    onLayout={(e) => { barW.current = e.nativeEvent.layout.width; }}
-                    onStartShouldSetResponder={() => true}
-                    onMoveShouldSetResponder={() => true}
-                    onResponderGrant={onSeekStart}
-                    onResponderMove={onSeekMove}
-                    onResponderRelease={onSeekEnd}
-                    onResponderTerminate={onSeekEnd}
-                  >
-                    <View style={styles.seekTrack}>
-                      <View style={[styles.seekFill, { width: `${shownFrac * 100}%` }]} />
-                    </View>
-                    <View style={[styles.seekKnob, { left: `${shownFrac * 100}%` }]} />
-                  </View>
-                  <Text style={styles.timeText}>{fmtTime(duration)}</Text>
+                  <View style={[styles.seekKnob, { left: `${shownFrac * 100}%` }]} />
                 </View>
-              )
+                <Text style={styles.timeText}>{fmtTime(duration)}</Text>
+              </View>
             ) : null}
 
             <View style={styles.controlsRow}>
-              {/* On TV the seek bar holds initial focus (see above), so the
-                  play button must NOT also claim hasTVPreferredFocus — two
-                  preferred-focus targets fight and focus can land on neither
-                  predictably. On phone there's no D-pad focus, so it's moot. */}
-              <TVFocusable style={[styles.ctrlBtn, styles.playBtn]} onPress={togglePlay} hasTVPreferredFocus={!IS_TV}>
+              {/* TV-only seek buttons. Each OK press steps 10s; rapid repeated
+                  presses accelerate (seekBy's streak: 10s → 30s → 60s), and
+                  the accumulate-then-commit logic means the player seeks once
+                  when the presses stop — crossing a movie takes seconds. */}
+              {IS_TV && !isLive ? (
+                <TVFocusable style={styles.ctrlBtn} onPress={() => seekBy(-10)}>
+                  <Text style={styles.ctrlIcon}>⏪ 10</Text>
+                </TVFocusable>
+              ) : null}
+
+              {/* Play holds initial focus on TV: controls appear → OK
+                  immediately play/pauses, LEFT reaches rewind, RIGHT reaches
+                  forward, no hunting. */}
+              <TVFocusable style={[styles.ctrlBtn, styles.playBtn]} onPress={togglePlay} hasTVPreferredFocus>
                 <Text style={styles.ctrlIconBig}>{playing ? '⏸' : '▶'}</Text>
               </TVFocusable>
+
+              {IS_TV && !isLive ? (
+                <TVFocusable style={styles.ctrlBtn} onPress={() => seekBy(10)}>
+                  <Text style={styles.ctrlIcon}>10 ⏩</Text>
+                </TVFocusable>
+              ) : null}
 
               <TVFocusable style={styles.ctrlBtn} onPress={() => setTrackPanel('audio')}>
                 <Text style={styles.ctrlIcon}>{`🔉 ${t('audio')}`}</Text>
@@ -505,26 +510,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: IS_TV ? 44 : 18, paddingBottom: IS_TV ? 26 : 14, paddingTop: 34,
     backgroundColor: 'rgba(0,0,0,0.5)',
   },
-  // Focus is shown by the BAR itself (bigger glowing knob, thicker track,
-  // gold elapsed-time label) — not by drawing a gold box around the whole
-  // row, which looked like a debug outline and clipped against the TV's
-  // overscan edges. seekRowFocused overrides TVFocusable's default gold
-  // focus ring back to transparent (focusStyle wins over focusRing).
-  seekRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 10, borderRadius: 12, paddingVertical: 4, paddingHorizontal: 8, borderWidth: 2, borderColor: 'transparent' },
-  seekRowFocused: { borderColor: 'transparent', backgroundColor: 'rgba(255,255,255,0.06)' },
+  seekRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 10, borderRadius: 12, paddingVertical: 4, paddingHorizontal: 8 },
   timeText: { color: '#fff', fontSize: IS_TV ? 13 : 11, fontWeight: '700', minWidth: IS_TV ? 62 : 44, textAlign: 'center', fontVariant: ['tabular-nums'] },
-  timeTextFocused: { color: COLORS.gold },
   seekTouch: { flex: 1, height: IS_TV ? 34 : 30, justifyContent: 'center' },
   seekTrack: { height: IS_TV ? 6 : 5, borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.22)', overflow: 'hidden' },
-  seekTrackFocused: { backgroundColor: 'rgba(255,255,255,0.32)' },
   seekFill: { height: '100%', backgroundColor: COLORS.gold },
   seekKnob: {
     position: 'absolute', top: '50%', width: IS_TV ? 16 : 14, height: IS_TV ? 16 : 14, borderRadius: IS_TV ? 8 : 7, backgroundColor: COLORS.gold,
     marginTop: IS_TV ? -8 : -7, marginLeft: IS_TV ? -8 : -7, shadowColor: COLORS.gold, shadowOpacity: 0.6, shadowRadius: 6, elevation: 3,
-  },
-  seekKnobFocused: {
-    width: 22, height: 22, borderRadius: 11, marginTop: -11, marginLeft: -11,
-    borderWidth: 3, borderColor: '#fff', shadowOpacity: 0.9, shadowRadius: 10, elevation: 6,
   },
   controlsRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: IS_TV ? 14 : 10 },
   ctrlBtn: {
