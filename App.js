@@ -1,20 +1,141 @@
+import React, { useEffect } from 'react';
 import { StatusBar } from 'expo-status-bar';
-import { StyleSheet, Text, View } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import * as SplashScreen from 'expo-splash-screen';
+import TVFocusable from './src/components/TVFocusable';
+import BootSplash from './src/components/BootSplash';
+import { NavigationContainer, DarkTheme } from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+
+import { COLORS } from './src/config';
+import { IS_TV } from './src/tv';
+import { I18nProvider, useI18n } from './src/i18n';
+import { PinProvider } from './src/context/PinContext';
+import { getSubtitleStyle } from './src/subtitleStyle';
+import { AdultUnlockProvider } from './src/context/AdultUnlockContext';
+import { DeviceProvider, useDevice } from './src/context/DeviceContext';
+import { BrowseProvider } from './src/context/BrowseContext';
+import { PlaybackProvider } from './src/context/PlaybackContext';
+
+import LockedScreen from './src/screens/LockedScreen';
+import PlaylistsScreen from './src/screens/PlaylistsScreen';
+import HubScreen from './src/screens/HubScreen';
+import BrowseScreen from './src/screens/BrowseScreen';
+import LivePlayerScreen from './src/screens/LivePlayerScreen';
+import SeriesDetailScreen from './src/screens/SeriesDetailScreen';
+import MovieDetailScreen from './src/screens/MovieDetailScreen';
+import SettingsScreen from './src/screens/SettingsScreen';
+import PlayerScreen from './src/screens/PlayerScreen';
+
+const Stack = createNativeStackNavigator();
+
+// Keep the NATIVE splash (app.json's expo-splash-screen config — DPX logo on
+// black) on screen through the whole device-bootstrap check, instead of the
+// default behavior of auto-hiding it the instant the first JS frame draws
+// and handing off to a SEPARATE "Connecting to DPX…" screen underneath. That
+// second screen was a redundant extra loading step on both phone and TV —
+// one native splash covering the entire wait is what's wanted instead.
+// Errors here are swallowed on purpose: on some devices the splash has
+// already auto-hidden by the time this runs, and that's fine — hideAsync()
+// below is a no-op in that case, not a crash.
+SplashScreen.preventAutoHideAsync().catch(() => {});
+
+const navTheme = {
+  ...DarkTheme,
+  colors: { ...DarkTheme.colors, background: COLORS.bg, card: COLORS.bg, text: COLORS.text, border: COLORS.border, primary: COLORS.gold },
+};
+
+function AppStack() {
+  return (
+    // TV boxes have weak GPUs: the stack's slide/fade screen transitions are
+    // exactly the frames that stutter when a new screen mounts heavy content
+    // (channel lists, poster grids) at the same time. Cutting the animation on
+    // TV makes every page change feel instant instead of janky — phones keep
+    // the normal transition, where the GPU can afford it.
+    <Stack.Navigator screenOptions={{ headerShown: false, animation: IS_TV ? 'none' : 'default' }}>
+      <Stack.Screen name="Playlists" component={PlaylistsScreen} />
+      <Stack.Screen name="Hub" component={HubScreen} />
+      <Stack.Screen name="Browse" component={BrowseScreen} />
+      <Stack.Screen name="LivePlayer" component={LivePlayerScreen} options={{ presentation: 'fullScreenModal' }} />
+      <Stack.Screen name="SeriesDetail" component={SeriesDetailScreen} />
+      <Stack.Screen name="MovieDetail" component={MovieDetailScreen} />
+      <Stack.Screen name="Settings" component={SettingsScreen} />
+      <Stack.Screen name="Player" component={PlayerScreen} options={{ presentation: 'fullScreenModal' }} />
+    </Stack.Navigator>
+  );
+}
+
+function RootGate() {
+  const { loading, error, status, bootstrap } = useDevice();
+  const { t } = useI18n();
+
+  // Native splash (app.json's expo-splash-screen — just the DPX logo image,
+  // unavoidable for the very first native-startup instant before JS runs at
+  // all) hides as soon as this first frame draws, handing off to BootSplash
+  // below. BootSplash then stays up for the WHOLE bootstrap check — this is
+  // the one JS loading screen the user sees, ported from the Windows app's
+  // #screen-loading, all the way through to Hub. Previously this returned
+  // null here (relying on the native splash alone) and PlaylistsScreen had
+  // its own separate-looking "opening" screen — two different screens back
+  // to back. Now both moments render the exact same <BootSplash />.
+  useEffect(() => { SplashScreen.hideAsync().catch(() => {}); }, []);
+
+  if (loading) return <BootSplash />;
+  if (error) {
+    return (
+      <View style={styles.errWrap}>
+        <Text style={styles.errGlyph}>⚠</Text>
+        <Text style={styles.errTitle}>{t('cantReach')}</Text>
+        <Text style={styles.errMsg}>{error}</Text>
+        <TVFocusable style={styles.retryBtn} onPress={bootstrap} hasTVPreferredFocus>
+          <Text style={styles.retryText}>{t('tryAgain')}</Text>
+        </TVFocusable>
+      </View>
+    );
+  }
+  if (status === 'active' || status === 'trial') {
+    return (
+      <BrowseProvider>
+        <PlaybackProvider>
+          <AdultUnlockProvider>
+            <AppStack />
+          </AdultUnlockProvider>
+        </PlaybackProvider>
+      </BrowseProvider>
+    );
+  }
+  return <LockedScreen />;
+}
 
 export default function App() {
+  // Android nav bar is hidden via the expo-navigation-bar config plugin
+  // (app.json) instead of imperative calls here — setVisibilityAsync/
+  // setBehaviorAsync were removed from the installed SDK version and calling
+  // them crashed the app on launch.
+  //
+  // Prime the subtitle-style memory cache long before any player screen can
+  // mount — players read it synchronously at first render (see
+  // subtitleStyle.js for why learning it late forced a stream reload).
+  useEffect(() => { getSubtitleStyle(); }, []);
   return (
-    <View style={styles.container}>
-      <Text>Open up App.js to start working on your app!</Text>
-      <StatusBar style="auto" />
-    </View>
+    <I18nProvider>
+      <PinProvider>
+        <DeviceProvider>
+          <NavigationContainer theme={navTheme}>
+            <RootGate />
+          </NavigationContainer>
+          <StatusBar hidden />
+        </DeviceProvider>
+      </PinProvider>
+    </I18nProvider>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#fff',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  errWrap: { flex: 1, backgroundColor: COLORS.bg, alignItems: 'center', justifyContent: 'center', padding: 28 },
+  errGlyph: { fontSize: 42, marginBottom: 10 },
+  errTitle: { color: COLORS.text, fontSize: 20, fontWeight: '800', marginBottom: 8 },
+  errMsg: { color: COLORS.muted, fontSize: 14, textAlign: 'center', marginBottom: 22 },
+  retryBtn: { backgroundColor: COLORS.gold, paddingVertical: 12, paddingHorizontal: 24, borderRadius: 12 },
+  retryText: { color: '#201500', fontWeight: '800' },
 });

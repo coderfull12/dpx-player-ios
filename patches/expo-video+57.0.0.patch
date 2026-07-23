@@ -1,0 +1,144 @@
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoModule.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoModule.kt
+index 65f16a5..ca7bece 100644
+--- a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoModule.kt
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoModule.kt
+@@ -417,6 +417,14 @@ private inline fun <reified T : VideoView> ViewDefinitionBuilder<T>.VideoViewCom
+   Prop("useExoShutter") { view: T, useExoShutter: Boolean? ->
+     view.useExoShutter = useExoShutter
+   }
++  // PATCHED (dpx): app-facing subtitle size/background control — expo-video
++  // otherwise only ever reads the OS accessibility captioning style, with no
++  // JS-facing way to change subtitle appearance at all.
++  Prop("subtitleStyle") { view: T, style: expo.modules.video.records.SubtitleStyleOptions? ->
++    android.util.Log.d("DPXSubtitle", "Prop(subtitleStyle) received: $style")
++    expo.modules.video.utils.SubtitleUtils.styleOverride = style
++    expo.modules.video.utils.SubtitleUtils.configureSubtitleView(view.playerView, view.context)
++  }
+   AsyncFunction("enterFullscreen") { view: T ->
+     view.enterFullscreen()
+   }.runOnQueue(Queues.MAIN)
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/records/SubtitleStyleOptions.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/records/SubtitleStyleOptions.kt
+new file mode 100644
+index 0000000..bb00390
+--- /dev/null
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/records/SubtitleStyleOptions.kt
+@@ -0,0 +1,16 @@
++package expo.modules.video.records
++
++import expo.modules.kotlin.records.Field
++import expo.modules.kotlin.records.Record
++import expo.modules.kotlin.types.OptimizedRecord
++
++// PATCHED (dpx): expo-video has no JS-facing control over subtitle appearance
++// at all — SubtitleUtils.configureSubtitleView only ever reads the Android
++// OS-level accessibility captioning settings. This record is the app-facing
++// override: `sizeScale` multiplies the base subtitle font size, `background`
++// picks the box behind the text ('none' | 'semi' | 'solid').
++@OptimizedRecord
++data class SubtitleStyleOptions(
++  @Field val sizeScale: Double = 1.0,
++  @Field val background: String = "semi"
++) : Record
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
+index 460fb7b..2823895 100644
+--- a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
+@@ -36,10 +36,15 @@ fun buildOkHttpDataSourceFactory(context: Context, videoSource: VideoSource): Ok
+ 
+   return OkHttpDataSource.Factory(client).apply {
+     val headers = videoSource.headers
+-    headers?.takeIf { it.isNotEmpty() }?.let {
++    // PATCHED (dpx): a User-Agent supplied in `headers` was applied TWICE —
++    // once through setDefaultRequestProperties and once through setUserAgent —
++    // so servers received "value, value". Strip it from the request properties
++    // and let setUserAgent be the single source of the header.
++    val userAgent = headers?.entries?.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: defaultUserAgent
++    val filteredHeaders = headers?.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
++    filteredHeaders?.takeIf { it.isNotEmpty() }?.let {
+       setDefaultRequestProperties(it)
+     }
+-    val userAgent = headers?.get("User-Agent") ?: defaultUserAgent
+     setUserAgent(userAgent)
+   }
+ }
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/SubtitleUtils.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/SubtitleUtils.kt
+index 52bdcd8..733815d 100644
+--- a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/SubtitleUtils.kt
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/SubtitleUtils.kt
+@@ -1,18 +1,33 @@
+ package expo.modules.video.utils
+ 
+ import android.content.Context
++import android.graphics.Color
++import android.util.Log
+ import android.util.TypedValue
+ import android.view.accessibility.CaptioningManager
+ import androidx.media3.ui.CaptionStyleCompat
+ import androidx.media3.ui.PlayerView
++import expo.modules.video.records.SubtitleStyleOptions
+ 
+ object SubtitleUtils {
++  // PATCHED (dpx): app-set override, applied on top of whatever the system
++  // accessibility captioning style provides. Kept static because
++  // configureSubtitleView is re-run by VideoView on every layout/visibility
++  // change and needs the latest app choice each time, not just at mount.
++  @Volatile
++  var styleOverride: SubtitleStyleOptions? = null
++
+   /**
+    * Configures the PlayerView's subtitle view to fix sizing issues with embedded styles.
+    * Disables embedded HLS subtitle styling and applies Android accessibility settings
+-   * with a reasonable base font size.
++   * with a reasonable base font size, then layers the app's own size/background
++   * override on top when one has been set from JS.
+    */
+   fun configureSubtitleView(playerView: PlayerView, context: Context) {
++    // DEBUG (dpx): temporary — run `adb logcat -s DPXSubtitle:*` while pressing
++    // a Subtitle Style button to see whether this ever runs, whether the
++    // override is null, and what values it computes.
++    Log.d("DPXSubtitle", "configureSubtitleView called, subtitleView=" + (playerView.subtitleView != null) + " override=" + styleOverride)
+     playerView.subtitleView?.apply {
+       setApplyEmbeddedStyles(false)
+       setApplyEmbeddedFontSizes(false)
+@@ -21,14 +36,38 @@ object SubtitleUtils {
+       val captioningManager = context.getSystemService(Context.CAPTIONING_SERVICE) as? CaptioningManager
+       val userStyle = captioningManager?.userStyle
+ 
++      var fontScale = 1f
+       if (userStyle != null) {
+         val systemStyle = CaptionStyleCompat.createFromCaptionStyle(userStyle)
+         setStyle(systemStyle)
++        fontScale = captioningManager.fontScale
++      }
+ 
+-        val fontScale = captioningManager.fontScale
+-        val baseFontSize = 16f // Reasonable base size
+-        setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, baseFontSize * fontScale)
++      val override = styleOverride
++      if (override != null) {
++        val bg = when (override.background) {
++          "solid" -> Color.argb(230, 0, 0, 0)
++          "none" -> Color.TRANSPARENT
++          else -> Color.argb(140, 0, 0, 0) // "semi" — matches the rest of the app's overlay chrome
++        }
++        val base = userStyle?.let { CaptionStyleCompat.createFromCaptionStyle(it) } ?: CaptionStyleCompat.DEFAULT
++        Log.d("DPXSubtitle", "applying override: sizeScale=" + override.sizeScale + " background=" + override.background + " bgColor=" + Integer.toHexString(bg))
++        setStyle(CaptionStyleCompat(base.foregroundColor, bg, base.windowColor, base.edgeType, base.edgeColor, base.typeface))
++        fontScale *= override.sizeScale.toFloat()
++      } else {
++        Log.d("DPXSubtitle", "no override set — using system/default style only")
+       }
++
++      val baseFontSize = 16f // Reasonable base size
++      setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, baseFontSize * fontScale)
++
++      // PATCHED (dpx): setStyle/setFixedTextSize update the view's paint
++      // parameters but Android doesn't always repaint immediately — normally
++      // it only visibly refreshes on the NEXT subtitle cue change. Forcing a
++      // layout + redraw here makes a style change apply to whatever cue is
++      // already on screen right now, not just future ones.
++      requestLayout()
++      invalidate()
+     }
+   }
+ 

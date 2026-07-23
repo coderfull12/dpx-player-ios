@@ -1,0 +1,228 @@
+diff --git a/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m b/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m
+index 54e29ee..025232c 100644
+--- a/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m
++++ b/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m
+@@ -34,6 +34,20 @@ static NSString *const playbackRate = @"rate";
+     BOOL _paused;
+     BOOL _autoplay;
+     BOOL _acceptInvalidCertificates;
++    // Set when we WANT to play but the view isn't on screen yet (no window /
++    // zero bounds). libVLC can't attach its video output to a view that
++    // isn't in the hierarchy, so a play() issued that early stalls silently
++    // and NO events ever fire (no load, no time, no pause) — the player just
++    // sits frozen at 0:00. We defer the actual play() until the view is
++    // genuinely ready (didMoveToWindow / layoutSubviews), which is the real
++    // fix for "first-time playback never starts until you tap play". This
++    // flag carries that intent across the gap.
++    BOOL _pendingPlay;
++    // Engine config of the CURRENT _player — lets setSource detect "same
++    // engine, different channel" and take the fast media-swap path instead
++    // of rebuilding a whole libVLC core per zap.
++    int _lastInitType;
++    NSDictionary * _lastInitOptions;
+ }
+ 
+ - (instancetype)initWithEventDispatcher:(RCTEventDispatcher *)eventDispatcher
+@@ -68,39 +82,107 @@ static NSString *const playbackRate = @"rate";
+         [self play];
+ }
+ 
++// Readiness gate: the drawable (this view) must be in a window with real
++// bounds before libVLC's video output can attach. If it isn't yet, remember
++// the intent (_pendingPlay) and start the moment the view becomes ready —
++// see didMoveToWindow / layoutSubviews. This is what makes first-time
++// playback reliably start on its own instead of stalling at 0:00.
++- (BOOL)viewReadyForPlayback
++{
++    return self.window != nil && !CGRectIsEmpty(self.bounds);
++}
++
++- (void)startPendingPlayIfReady
++{
++    if (_pendingPlay && _player && !_paused && [self viewReadyForPlayback]) {
++        _pendingPlay = NO;
++        // Through -play, not [_player play], so the deferred start gets the
++        // same audio-session activation as a direct one.
++        [self play];
++    }
++}
++
+ - (void)play
+ {
+-    if (_player) {
++    if (!_player) return;
++    _paused = NO;
++    if ([self viewReadyForPlayback]) {
++        _pendingPlay = NO;
++        // Re-assert the shared audio session before starting: another
++        // instance's teardown (or upstream code) may have deactivated it,
++        // and libVLC opening against an inactive session is one of the
++        // silent-stall paths (spinner forever, fixed by manual pause/play —
++        // which worked precisely because it re-ran this activation).
++        [[AVAudioSession sharedInstance] setActive:YES error:nil];
+         [_player play];
+-        _paused = NO;
++    } else {
++        // View not on screen yet — start as soon as it is.
++        _pendingPlay = YES;
+     }
+ }
+ 
+ - (void)pause
+ {
++    _pendingPlay = NO;
+     if (_player) {
+         [_player pause];
+         _paused = YES;
+     }
+ }
+ 
+-- (void)setSource:(NSDictionary *)source
++- (void)didMoveToWindow
+ {
+-    if (_player) {
+-        [self _release];
+-    }
++    [super didMoveToWindow];
++    [self startPendingPlayIfReady];
++}
+ 
+-    _videoInfo = nil;
++- (void)layoutSubviews
++{
++    [super layoutSubviews];
++    [self startPendingPlayIfReady];
++}
+ 
++- (void)setSource:(NSDictionary *)source
++{
+     // [bavv edit start]
+     NSString* uriString = [source objectForKey:@"uri"];
+     NSURL* uri = [NSURL URLWithString:uriString];
+     int initType = [source objectForKey:@"initType"];
+     NSDictionary* initOptions = [source objectForKey:@"initOptions"];
++    BOOL accept = [[source objectForKey:@"acceptInvalidCertificates"] boolValue];
++
++    // FAST PATH — channel zapping. Each VLCMediaPlayer created with
++    // initWithOptions owns an entire private libVLC core (VLCLibrary):
++    // tearing one down and standing a new one up costs hundreds of ms of
++    // pure engine churn (thread pools, module banks, logger, dialog
++    // provider) before a single network byte moves — per channel change.
++    // When only the URL differs and the engine configuration (initOptions /
++    // cert policy / initType) is IDENTICAL — which is every zap, since the
++    // app's options don't vary per channel — reuse the existing engine and
++    // just swap the media: stop, new VLCMedia, play. This is how VLCKit is
++    // meant to be driven, makes zapping dramatically faster, and sidesteps
++    // the heavyweight teardown path entirely while flipping channels.
++    if (_player && initType == _lastInitType && accept == _acceptInvalidCertificates &&
++        ((initOptions == nil && _lastInitOptions == nil) || [initOptions isEqual:_lastInitOptions])) {
++        _videoInfo = nil;
++        [_player stop];
++        _player.media = [VLCMedia mediaWithURL:uri];
++        if (_autoplay)
++            [self play];
++        return;
++    }
++
++    if (_player) {
++        [self _release];
++    }
++
++    _videoInfo = nil;
+ 
+     // Get acceptInvalidCertificates from source
+-    _acceptInvalidCertificates = [[source objectForKey:@"acceptInvalidCertificates"] boolValue];
++    _acceptInvalidCertificates = accept;
+     NSLog(@"iOS: Set acceptInvalidCertificates to %@", _acceptInvalidCertificates ? @"YES" : @"NO");
++    _lastInitType = initType;
++    _lastInitOptions = initOptions;
+ 
+     if (initType == 1) {
+         _player = [[VLCMediaPlayer alloc] init];
+@@ -113,8 +195,20 @@ static NSString *const playbackRate = @"rate";
+ 
+     VLCLibrary *library = _player.libraryInstance;
+ 
++    // Debug-level logging here was firing constantly from many libVLC worker
++    // threads (every frame/demux event), which meant there was almost always
++    // a thread holding a read-lock on libVLC's internal log rwlock. Tearing
++    // a player down (setSource replacing it, or removeFromSuperview on
++    // unmount) releases this VLCLibrary synchronously on the MAIN thread,
++    // and that dealloc needs a WRITE-lock on the same rwlock — with debug
++    // logging keeping it constantly read-locked from elsewhere, that write
++    // frequently deadlocked, hanging the main thread forever. iOS then
++    // force-kills the whole app after its 5s "failed to terminate
++    // gracefully" watchdog (RBSTerminateContext/SIGKILL). Error-level
++    // logging is quiet enough in practice that a dealloc reliably finds the
++    // lock free.
+     VLCConsoleLogger *consoleLogger = [[VLCConsoleLogger alloc] init];
+-    consoleLogger.level = kVLCLogLevelDebug;
++    consoleLogger.level = kVLCLogLevelError;
+     library.loggers = @[consoleLogger];
+ 
+     // Create dialog provider with custom UI to handle dialogs programmatically
+@@ -122,10 +216,14 @@ static NSString *const playbackRate = @"rate";
+     self.dialogProvider.customRenderer = self;
+     _player.media = [VLCMedia mediaWithURL:uri];
+ 
++    // Route through -play (not [_player play] directly) so it goes through
++    // the readiness gate — on first mount the view usually isn't on screen
++    // yet, and starting before it is was the root cause of playback stalling
++    // at 0:00 until a manual pause/play. On a same-screen source swap (e.g.
++    // subtitle-style reload) the view IS already ready, so this plays
++    // immediately as before.
+     if (_autoplay)
+-        [_player play];
+-    
+-    [[AVAudioSession sharedInstance] setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
++        [self play];
+ }
+ 
+ - (void)setAutoplay:(BOOL)autoplay
+@@ -398,10 +496,21 @@ static NSString *const playbackRate = @"rate";
+ {
+     @try {
+         if (_player) {
+-            [_player saveVideoSnapshotAt:path withWidth:_player.videoSize.width andHeight:_player.videoSize.height];
++            // "$TMP/name.jpg" resolves to the app's temp directory here on
++            // the native side — JS has no filesystem API of its own to learn
++            // a writable path (deliberately: adding expo-file-system just
++            // for this broke app launch outright with a Swift ABI mismatch
++            // against ExpoModulesCore). The resolved ABSOLUTE path goes back
++            // in the onSnapshot event, which is how JS finds the file to
++            // display (freeze-frame cover during subtitle-style reloads).
++            NSString *resolved = path;
++            if ([path hasPrefix:@"$TMP/"]) {
++                resolved = [NSTemporaryDirectory() stringByAppendingPathComponent:[path substringFromIndex:5]];
++            }
++            [_player saveVideoSnapshotAt:resolved withWidth:_player.videoSize.width andHeight:_player.videoSize.height];
+             self.onSnapshot(@{
+                 @"success": @YES,
+-                @"path": path,
++                @"path": resolved,
+                 @"error": [NSNull null],
+                 @"target": self.reactTag
+             });
+@@ -526,9 +635,22 @@ static NSString *const playbackRate = @"rate";
+     if (_player.media)
+         [_player stop];
+ 
++    // NOTE: deliberately NO AVAudioSession deactivation here (upstream had
++    // `setActive:NO` at the end of setSource; an earlier revision of this
++    // patch moved it here). The audio session is PROCESS-GLOBAL — one per
++    // app, shared by every player instance. Deactivating it from any one
++    // instance's teardown can land while a DIFFERENT instance is mid-open
++    // (e.g. the Browse screen's mini live player unmounting right as the
++    // fullscreen movie player starts — React unmount timing guarantees
++    // nothing about order), freezing the new player's pipeline: infinite
++    // buffering spinner until a manual pause/play reactivates the session.
++    // Teardown must never touch the shared session; -play activates it
++    // explicitly instead, which is the direction that can't break anyone.
++
+     if (_player)
+         _player = nil;
+ 
++    _lastInitOptions = nil;
+     _eventDispatcher = nil;
+ }
+ 

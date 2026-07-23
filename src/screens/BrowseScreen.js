@@ -1,0 +1,1077 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { View, Text, TouchableOpacity, FlatList, Image, ActivityIndicator, StyleSheet, TextInput, ScrollView, Pressable, InteractionManager, findNodeHandle, BackHandler, useWindowDimensions } from 'react-native';
+import { Commands as ViewCommands } from 'react-native/Libraries/Components/View/ViewNativeComponent';
+import { Ionicons } from '@expo/vector-icons';
+import { useIsFocused } from '@react-navigation/native';
+import { COLORS } from '../config';
+import { useI18n } from '../i18n';
+import { useBrowse } from '../context/BrowseContext';
+import { usePlayback } from '../context/PlaybackContext';
+import { useAdultUnlock } from '../context/AdultUnlockContext';
+import LivingBackground from '../components/LivingBackground';
+import TVFocusable from '../components/TVFocusable';
+import CloseX from '../components/CloseX';
+import LiveVideoView, { IS_VLC } from '../video/LiveVideoView';
+import { IS_TV } from '../tv';
+import * as Store from '../store';
+import * as Xtream from '../xtream';
+
+const FAVS = '__favs__';
+const RECENT = '__recent__';
+const TABS = ['live', 'movies', 'series'];
+// Fixed category-chip row height — see the catChip style comment. Must
+// match exactly what CatChip actually renders (paddingVertical is gone from
+// the style now that height is fixed, so this is the only place row size is
+// controlled) and what the sidebar FlatList's getItemLayout uses below.
+const CAT_CHIP_HEIGHT = 52;
+const CAT_CHIP_GAP = 5;
+
+/**
+ * List items are memoized so unrelated BrowseScreen re-renders — above all,
+ * typing in the search box, which sets state on EVERY keystroke — don't force
+ * every visible row to re-render. That churn was a major source of the sluggish
+ * feel on a TV box's weak CPU.
+ *
+ * For the memo to actually hold, each item takes the raw `item` plus a handler
+ * that is STABLE across renders (see the handler refs in BrowseScreen) and
+ * calls it with that item itself. Passing `onPress={() => f(item)}` from the
+ * parent instead would allocate a new function every render, so every memo
+ * comparison would fail and the memo would do nothing at all.
+ */
+const CatChip = React.memo(function CatChip({ cat, locked, isFavs, isRecent, active, count, totalLabel, onPress, autoFocus, innerRef }) {
+  return (
+    <TVFocusable
+      style={[styles.catChip, active && styles.catChipActive, locked && styles.catChipLocked]}
+      onPress={() => onPress(cat.category_id)}
+      hasTVPreferredFocus={autoFocus}
+      innerRef={innerRef}
+    >
+      {/* Favorites/Recently Viewed/locked all get a leading Ionicon instead
+          of a raw emoji — 🔒 (locked/adult categories, e.g. panels' own "For
+          Adults" category) tofu'd on iOS same as 🕐 did baked into the old
+          i18n string. */}
+      <View style={styles.catNameRow}>
+        {isFavs ? <Ionicons name="star" size={12} color={COLORS.gold} style={styles.catNameIcon} /> : null}
+        {isRecent ? <Ionicons name="time-outline" size={12} color="#6fb3ff" style={styles.catNameIcon} /> : null}
+        {locked ? <Ionicons name="lock-closed" size={12} color={COLORS.text} style={styles.catNameIcon} /> : null}
+        <Text style={[styles.catName, isFavs && { color: COLORS.gold }, isRecent && { color: '#6fb3ff' }, active && styles.catTextActive]} numberOfLines={1}>
+          {cat.category_name}
+        </Text>
+      </View>
+      {/* Always rendered — count arriving later (background prefetch) or
+          never (this section has no count concept) must NOT change row
+          height, since that's exactly what breaks getItemLayout and causes
+          a visible jump under the user's focus mid-scroll. Invisible instead
+          of unmounted reserves the same space either way. */}
+      <Text style={[styles.catTotal, active && styles.catTextActive, count == null && styles.catTotalHidden]} numberOfLines={1}>
+        {count != null ? `${totalLabel}: ${count}` : ' '}
+      </Text>
+    </TVFocusable>
+  );
+});
+
+const ChannelRow = React.memo(function ChannelRow({ item, active, isFav, onPress, onLongPress, autoFocus, nextFocusLeft, nextFocusUp, innerRef }) {
+  return (
+    <TVFocusable
+      style={[styles.row, active && styles.rowActive]}
+      focusScale={1}
+      activeOpacity={0.85}
+      onPress={() => onPress(item)}
+      nextFocusLeft={nextFocusLeft}
+      nextFocusUp={nextFocusUp}
+      innerRef={innerRef}
+      // Hold OK/tap-and-hold for 1s to toggle favorite — long enough that
+      // normal navigation presses never trigger it by accident, short enough
+      // not to feel like the press was ignored (3s, then 1.5s did, per user testing).
+      onLongPress={() => onLongPress(item)}
+      delayLongPress={1000}
+      hasTVPreferredFocus={autoFocus}
+    >
+      {/* resizeMethod=resize downsamples at decode: IPTV logos are often
+          512px+ being drawn into a 28px box, and decoding them at full size is
+          pure wasted heap on a low-memory device. fadeDuration=0 drops
+          Android's default 300ms per-image fade-in. */}
+      {item.logo
+        ? <Image source={{ uri: item.logo }} style={styles.logo} resizeMode="contain" resizeMethod="resize" fadeDuration={0} />
+        : <View style={[styles.logo, styles.logoPh]}><Ionicons name="radio-outline" size={12} color={COLORS.muted} /></View>}
+      {/* Now-playing badge: a dark round chip with a gold play glyph, instead
+          of the bare black text triangle that looked like a rendering
+          glitch on the gold active row. */}
+      {active ? (
+        <View style={styles.playingBadge}>
+          <Ionicons name="play" size={8} color={COLORS.gold} />
+        </View>
+      ) : null}
+      {/* clock = this channel has catch-up / archive on the server */}
+      {item.tvArchive ? <Ionicons name="time-outline" size={12} color={COLORS.text2} style={styles.catchupDot} /> : null}
+      <Text style={[styles.rowName, active && { color: '#201500' }]} numberOfLines={1}>{item.name}</Text>
+      {/* Vector star instead of the old emoji/text glyph — renders as a
+          consistent, sharp gold star on every row state and every device,
+          instead of varying with whatever emoji font the box ships. */}
+      {isFav ? <Ionicons name="star" size={12} color={COLORS.gold} style={styles.rowFavStar} /> : null}
+    </TVFocusable>
+  );
+});
+
+const PosterTile = React.memo(function PosterTile({ item, isFav, onPress, onLongPress, autoFocus, nextFocusLeft, nextFocusUp }) {
+  return (
+    // delayLongPress must match ChannelRow's 1000ms — without it, posters used
+    // RN's 500ms default and a slightly slow tap was toggling favorites.
+    <TVFocusable style={styles.poster} onPress={() => onPress(item)} onLongPress={() => onLongPress(item)} delayLongPress={1000} hasTVPreferredFocus={autoFocus} nextFocusLeft={nextFocusLeft} nextFocusUp={nextFocusUp}>
+      {item.logo
+        ? <Image source={{ uri: item.logo }} style={styles.posterImg} resizeMethod="resize" fadeDuration={0} />
+        : <View style={[styles.posterImg, styles.logoPh]}><Ionicons name="film-outline" size={22} color={COLORS.muted} /></View>}
+      {isFav ? <Ionicons name="star" size={12} color={COLORS.gold} style={styles.posterStar} /> : null}
+      <Text style={styles.posterName} numberOfLines={2}>{item.name}</Text>
+    </TVFocusable>
+  );
+});
+
+export default function BrowseScreen({ route, navigation }) {
+  const { tab } = route.params;
+  const { t } = useI18n();
+  const { xtCats, loadCategory, searchSection, categoryCount } = useBrowse();
+  const { player, liveUri, liveHeaders, livePlaying, reportLiveError, reportLiveLoaded, liveItem, playLive, stopLive, getLastLive } = usePlayback();
+  const { unlocked, unlockIfNeeded, lock, categoryIsAdult, itemIsAdult } = useAdultUnlock();
+  const isFocused = useIsFocused();
+
+  const [activeCat, setActiveCat] = useState(null);
+  const [catItems, setCatItems] = useState([]);       // items of the active category
+  const [itemsLoading, setItemsLoading] = useState(false);
+  const [search, setSearch] = useState('');
+  const [searchItems, setSearchItems] = useState(null); // null = not searching
+  const [searching, setSearching] = useState(false);
+  const [favIds, setFavIds] = useState(new Set());
+  const [favItems, setFavItems] = useState([]);
+  const [recentItems, setRecentItems] = useState([]);
+  const [catchupFor, setCatchupFor] = useState(null); // channel whose catch-up list is open
+
+  // Closes the catch-up overlay on hardware back — this used to be RN
+  // <Modal>'s own back-button interception via onRequestClose, lost when the
+  // overlay moved to a plain View (see CatchupModal below).
+  useEffect(() => {
+    if (!catchupFor) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => { setCatchupFor(null); return true; });
+    return () => sub.remove();
+  }, [catchupFor]);
+
+  const loadSeq = useRef(0);
+  const searchT = useRef(null);
+  const searchSeq = useRef(0); // bumped on every new query/tab switch so a stale in-flight search can't overwrite fresher results
+
+  // Native Android focus routing: pressing LEFT from the content lists must
+  // land on the ACTIVE category chip, not whatever chip is geometrically
+  // nearest (usually Favorites at the top). hasTVPreferredFocus can't do this
+  // — it only affects initial focus when a view appears, not directional
+  // D-pad moves — so the rows point their nextFocusLeft at the active chip's
+  // native node instead, which Android's focus engine honors directly.
+  const [activeChipNode, setActiveChipNode] = useState(null);
+  const activeChipCb = useCallback((n) => { if (n) setActiveChipNode(n); }, []);
+  const catFocusHandle = IS_TV && activeChipNode ? findNodeHandle(activeChipNode) : undefined;
+
+  // Restoring focus to whatever channel you were actually watching (e.g.
+  // after closing a catch-up recording, or exiting the fullscreen live
+  // player back to this screen) needs an imperative nudge — the Browse
+  // screen never unmounts under either of those (modal push / same-tab
+  // return), so ChannelRow's hasTVPreferredFocus (a MOUNT-time-only signal)
+  // doesn't refire on return. Track the active row's native node here and
+  // re-request focus on it explicitly whenever this screen regains focus.
+  const [activeChanNode, setActiveChanNode] = useState(null);
+  const activeChanCb = useCallback((n) => { if (n) setActiveChanNode(n); }, []);
+  useEffect(() => {
+    if (!IS_TV || !isFocused || tab !== 'live' || !liveItem) return;
+    // Exiting the fullscreen live player back to Browse doesn't go through
+    // the tab-switch effect below (the tab never actually changed), so if
+    // you'd browsed to a DIFFERENT category before going fullscreen, the
+    // sidebar was left showing that other category — the playing channel's
+    // own row wasn't even in the list to focus. Re-open its real category
+    // first; the channel list re-render that follows re-fires activeChanCb
+    // on the correct row, which re-triggers this same effect to finish the
+    // job below.
+    if (activeCat !== liveItem.catId) { selectCategory(liveItem.catId, true); return; }
+    if (activeChanNode) ViewCommands.requestTVFocus(activeChanNode);
+  }, [isFocused, tab, liveItem, activeCat, activeChanNode]);
+
+  // Same idea, one level up: pressing UP from the content list's TOP row
+  // must land on the ACTIVE tab pill (Live TV/Movies/Series — whichever one
+  // is actually open), not whatever tab button is geometrically nearest.
+  // With three tab pills sitting side by side, plain spatial UP was landing
+  // on a neighboring tab instead of the open one.
+  const [activeTabNode, setActiveTabNode] = useState(null);
+  const activeTabCb = useCallback((n) => { if (n) setActiveTabNode(n); }, []);
+  const tabFocusHandle = IS_TV && activeTabNode ? findNodeHandle(activeTabNode) : undefined;
+
+  const categories = xtCats?.[tab] || [];
+
+  // Tab switch: instant — categories are already in memory; only the first
+  // category's streams are fetched (Samsung-app style lazy loading).
+  useEffect(() => {
+    if (tab !== 'live') stopLive(); // leaving Live TV stops playback
+    searchSeq.current++; // cancel any search still in flight from the previous tab
+    setSearch('');
+    setSearchItems(null);
+    // Re-entering Live TV while a channel is already playing (mini player
+    // survives Hub → Browse navigation via PlaybackContext) must open THAT
+    // channel's own category — defaulting to the first category every time,
+    // like every other tab does, left the sidebar on the wrong category and
+    // the channel list simply didn't contain the channel that was playing.
+    const first = (tab === 'live' && liveItem?.catId)
+      ? liveItem.catId
+      : categories.length ? categories[0].category_id : FAVS;
+    selectCategory(first, true);
+    refreshFavRecent();
+
+    // Live TV: resume the last-played channel, or auto-play the first channel
+    // of the first category on the very first open — always in the mini player.
+    //
+    // Deferred with InteractionManager: kicking off a stream during the
+    // Hub→Browse navigation made the channel start playing BEFORE the page had
+    // finished opening, and on a low-power TV the decoder spinning up while the
+    // screen was still laying out the channel list made the whole transition
+    // crawl. Waiting for interactions to settle lets the page paint first, then
+    // playback starts — the page opens fast, and the video comes a beat later.
+    if (tab === 'live' && !liveItem) {
+      // InteractionManager alone wasn't enough on TV: with the native-stack
+      // transition running on the NATIVE thread, JS-side "interactions" can
+      // report finished while the screen is still animating in, so the decoder
+      // still spun up mid-transition and dragged it down. An extra fixed delay
+      // on TV guarantees the page is fully painted and idle before the stream
+      // starts — the page opens instantly, the video follows a beat later.
+      let timer;
+      const task = InteractionManager.runAfterInteractions(() => {
+        const start = () => {
+          const last = getLastLive();
+          if (last) {
+            // Resuming needs its own category's channel list too — playLive(item)
+            // with no second argument leaves liveList empty, which is why the
+            // fullscreen channel-list panel came up blank on resume.
+            playLive(last);
+            loadCategory('live', last.catId).then((chs) => { if (chs.length) playLive(last, chs); }).catch(() => {});
+          } else if (categories.length) {
+            loadCategory('live', categories[0].category_id)
+              .then((chs) => { if (chs.length && !getLastLive()) playLive(chs[0], chs); })
+              .catch(() => {});
+          }
+        };
+        if (IS_TV) timer = setTimeout(start, 700); else start();
+      });
+      return () => { task.cancel(); clearTimeout(timer); };
+    }
+  }, [tab]);
+
+  // Leaving the Browse screen entirely (Home button, hardware back) stops live
+  // playback AND re-locks adult content — the PIN unlock lasts for the visit
+  // to this section, not for the whole app session.
+  useEffect(() => () => { stopLive(); lock(); }, []);
+
+  async function refreshFavRecent() {
+    const favType = tab === 'live' ? 'live' : tab === 'movies' ? 'movie' : 'series';
+    const [favs, rec] = await Promise.all([Store.favs(), Store.recent()]);
+    const favForTab = favs.filter((f) => f.type === favType);
+    setFavItems(favForTab);
+    setRecentItems(rec.filter((f) => f.type === favType));
+    setFavIds(new Set(favForTab.map(Store.idOf)));
+  }
+
+  async function toggleFav(it) {
+    await Store.toggleFav(it);
+    refreshFavRecent();
+  }
+
+  async function selectCategory(catId, skipGate) {
+    if (!skipGate) {
+      const raw = categories.find((c) => c.category_id === catId);
+      if (raw && !(await unlockIfNeeded(raw))) return;
+    }
+    searchSeq.current++; // cancel any search still in flight
+    setSearch('');
+    setSearchItems(null);
+    setActiveCat(catId);
+    if (catId === FAVS || catId === RECENT) { setCatItems([]); return; }
+    const seq = ++loadSeq.current;
+    setItemsLoading(true);
+    try {
+      const items = await loadCategory(tab, catId);
+      if (seq === loadSeq.current) setCatItems(items);
+    } catch (e) {
+      if (seq === loadSeq.current) setCatItems([]);
+    } finally {
+      if (seq === loadSeq.current) setItemsLoading(false);
+    }
+  }
+
+  // Search: debounce, then walk the section CATEGORY BY CATEGORY, keeping only
+  // matches. Fetching the whole section in one request used to crash the app
+  // outright on a large playlist (a native out-of-memory, not something a
+  // try/catch can save) before a single result could even show. This bounds
+  // peak memory to one category at a time and shows matches as they're found.
+  function onSearchChange(text) {
+    setSearch(text);
+    clearTimeout(searchT.current);
+    const q = text.trim().toLowerCase();
+    const mySeq = ++searchSeq.current; // supersedes any still-running search
+    if (!q) { setSearchItems(null); setSearching(false); return; }
+    searchT.current = setTimeout(() => {
+      setSearching(true);
+      setSearchItems([]);
+      searchSection(tab, q, {
+        onMatches: (matches) => {
+          if (searchSeq.current !== mySeq) return; // stale — a newer search or tab switch superseded this one
+          setSearchItems((prev) => (prev || []).concat(matches));
+        },
+        shouldContinue: () => searchSeq.current === mySeq,
+      })
+        .catch(() => {})
+        .finally(() => { if (searchSeq.current === mySeq) setSearching(false); });
+    }, 350);
+  }
+
+  const items = useMemo(() => {
+    let list;
+    if (searchItems !== null) list = searchItems;
+    else if (activeCat === FAVS) list = favItems;
+    else if (activeCat === RECENT) list = recentItems;
+    else list = catItems;
+    if (!unlocked) list = list.filter((it) => !itemIsAdult(it));
+    return list;
+  }, [searchItems, activeCat, catItems, favItems, recentItems, unlocked]);
+
+  async function selectLiveChannel(it) {
+    if (!unlocked && itemIsAdult(it) && !(await unlockIfNeeded({ category_name: it.name }))) return;
+    playLive(it, items);     // shared player + current list, for prev/next in fullscreen
+    refreshFavRecent();
+  }
+
+  /**
+   * First press on a channel puts it in the mini player; pressing the channel
+   * that's ALREADY playing opens it fullscreen.
+   *
+   * This replaces a 350ms double-tap window, which a D-pad remote can't
+   * reliably produce (and which made the second press a race even on touch).
+   * Keying off "is this already the active channel" instead means there's no
+   * timing to get right, and it reads the same on a remote and a phone.
+   */
+  async function handleChannelPress(it) {
+    if (liveItem && Store.idOf(liveItem) === Store.idOf(it)) {
+      goFullscreen();
+      return;
+    }
+    await selectLiveChannel(it);
+  }
+
+  // iOS/VLC: the mini player must release its stream connection BEFORE the
+  // fullscreen player opens its own — waiting for isFocused to flip false
+  // isn't enough, since that only happens once the nav transition COMPLETES,
+  // leaving mini + fullscreen connected simultaneously for the whole
+  // transition (a panel with a 1-connection limit refuses the second — black
+  // fullscreen). miniSuspended unmounts the mini in the SAME commit as the
+  // navigate call; it resets when this screen regains focus.
+  const [miniSuspended, setMiniSuspended] = useState(false);
+  useEffect(() => { if (isFocused) setMiniSuspended(false); }, [isFocused]);
+
+  function goFullscreen() {
+    if (IS_VLC) setMiniSuspended(true);
+    navigation.navigate('LivePlayer');
+  }
+
+  function expandToFullscreen() {
+    if (!liveItem) return;
+    goFullscreen();
+  }
+
+  async function openItem(it) {
+    if (!unlocked && itemIsAdult(it) && !(await unlockIfNeeded({ category_name: it.name }))) return;
+    await Store.addRecent(it);
+    refreshFavRecent();
+    if (it.type === 'series') { navigation.navigate('SeriesDetail', { item: it }); return; }
+    if (it.type === 'movie') { navigation.navigate('MovieDetail', { item: it }); return; }
+    navigation.navigate('Player', { url: it.url, name: it.name, kind: it.type, item: it });
+  }
+
+  // Stable identities for the handlers passed to the memoized list items. These
+  // functions close over state that changes constantly (items, favIds, search),
+  // so passing them directly would give every row a new prop each render and
+  // defeat React.memo. Routing through a ref keeps the callback identity fixed
+  // for the component's whole life while still always invoking the LATEST
+  // handler, so rows only re-render when their own data actually changes.
+  const handlers = useRef();
+  handlers.current = { handleChannelPress, openItem, toggleFav, selectCategory };
+  const onChannelPress = useCallback((it) => handlers.current.handleChannelPress(it), []);
+  const onItemPress = useCallback((it) => handlers.current.openItem(it), []);
+  const onItemLongPress = useCallback((it) => handlers.current.toggleFav(it), []);
+  const onCategoryPress = useCallback((catId) => handlers.current.selectCategory(catId), []);
+
+  const contentLoading = itemsLoading || searching;
+
+  return (
+    <View style={styles.wrap}>
+      <LivingBackground dim />
+
+      {/* ── TOP BAR — DPX PLAYER brand, pipe, Home + section pills, search ── */}
+      <View style={styles.topBar}>
+        <View style={styles.brand}>
+          <Text style={styles.brandDpx}>DPX</Text>
+          <Text style={styles.brandPlayer}> PLAYER</Text>
+        </View>
+        <View style={styles.tabPipe} />
+        <View style={styles.tabRow}>
+          <TVFocusable style={styles.tabBtn} onPress={() => { stopLive(); navigation.navigate('Hub'); }}>
+            <Text style={styles.tabBtnText}>{`⌂ ${t('home')}`}</Text>
+          </TVFocusable>
+          {TABS.map((tb) => (
+            <TVFocusable
+              key={tb}
+              style={[styles.tabBtn, tab === tb && styles.tabBtnActive]}
+              onPress={() => tab !== tb && navigation.setParams({ tab: tb })}
+              innerRef={IS_TV && tab === tb ? activeTabCb : undefined}
+            >
+              <Text style={[styles.tabBtnText, tab === tb && styles.tabBtnTextActive]}>
+                {t(tb === 'live' ? 'liveTv' : tb === 'movies' ? 'movies' : 'series')}
+              </Text>
+            </TVFocusable>
+          ))}
+        </View>
+        <View style={styles.searchWrap}>
+          <Ionicons name="search-outline" size={13} color={COLORS.muted} style={styles.searchIco} />
+          <TextInput
+            style={styles.search}
+            placeholder={t('searchPlaceholder')}
+            placeholderTextColor={COLORS.muted}
+            value={search}
+            onChangeText={onSearchChange}
+          />
+        </View>
+      </View>
+
+      {/* key={tab} → fully remount the columns on tab switch, so the layout &
+          scroll position always start clean (no size/scroll-jump glitch). */}
+      <View style={styles.mainBody} key={tab}>
+        {/* ── LEFT SIDEBAR — categories ── */}
+        <View style={[styles.sidebar, tab === 'live' ? styles.sidebarLive : styles.sidebarGrid]}>
+          <FlatList
+            data={[{ category_id: FAVS, category_name: t('favorites') }, { category_id: RECENT, category_name: t('recentlyViewed') }, ...categories]}
+            keyExtractor={(c) => c.category_id}
+            // TRUE on purpose — confirmed on a real 1GB-RAM box that leaving
+            // this off (previously `false`) let every row you scrolled past
+            // stay permanently mounted, each holding a decoded logo bitmap
+            // that never got released. Memory climbed the entire time the
+            // user scrolled (90MB → 428MB over ~30 minutes, watched live via
+            // `adb shell logcat`'s am_pss records) until the OS killed the
+            // process outright. windowSize + this together is what actually
+            // bounds memory to "a few screens' worth of rows", not just this
+            // comment's original claim of shrinking the pre-render window.
+            removeClippedSubviews={true}
+            windowSize={5}
+            initialNumToRender={14}
+            // Was the one list on this screen without this — FlatList had to
+            // measure every row's real layout before it could virtualize
+            // correctly, which is slow on weak CPUs and is a big part of why
+            // this specific list scrolled worse than the channel list next
+            // to it (which already had getItemLayout). Only possible now
+            // that every row is a fixed height (see catChip/CAT_CHIP_HEIGHT).
+            getItemLayout={(_, index) => ({ length: CAT_CHIP_HEIGHT, offset: (CAT_CHIP_HEIGHT + CAT_CHIP_GAP) * index, index })}
+            contentContainerStyle={{ padding: 7, gap: 5 }}
+            renderItem={({ item, index }) => {
+              const locked = item.category_id !== FAVS && item.category_id !== RECENT && !unlocked && categoryIsAdult(item);
+              const isFavs = item.category_id === FAVS;
+              const isRecent = item.category_id === RECENT;
+              const active = activeCat === item.category_id && searchItems === null;
+              const count = isFavs ? favItems.length : isRecent ? recentItems.length
+                : categoryCount(tab, item.category_id);
+              return (
+                <CatChip
+                  cat={item}
+                  locked={locked}
+                  isFavs={isFavs}
+                  isRecent={isRecent}
+                  active={active}
+                  count={count}
+                  totalLabel={t('total')}
+                  onPress={onCategoryPress}
+                  // Preferred focus is the ACTIVE category, not index 0. Before,
+                  // the first chip always claimed it, so pressing LEFT from the
+                  // channel list snapped focus back to the top of the category
+                  // list instead of the category you're actually viewing.
+                  autoFocus={active}
+                  innerRef={IS_TV && active ? activeChipCb : undefined}
+                />
+              );
+            }}
+          />
+        </View>
+
+        {/* ── CONTENT ── */}
+        <View style={[styles.content, tab === 'live' && styles.contentLive]}>
+          {contentLoading ? (
+            <View style={styles.contentLoading}>
+              <ActivityIndicator color={COLORS.gold} size="large" />
+            </View>
+          ) : tab === 'live' ? (
+            <FlatList
+              key="live-list"
+              data={items}
+              keyExtractor={(it) => it.streamId}
+              // TRUE — see the sidebar's comment above. This is the list that
+              // actually reproduced the crash: scrolling deep into a 200+
+              // channel category with this off meant every row + its decoded
+              // logo bitmap stayed mounted forever. windowSize alone only
+              // limits the PRE-render range; clipping is what releases rows
+              // once they've scrolled well past the viewport.
+              removeClippedSubviews={true}
+              windowSize={5}
+              initialNumToRender={14}
+              maxToRenderPerBatch={8}
+              updateCellsBatchingPeriod={60}
+              contentContainerStyle={{ padding: 7, gap: 5 }}
+              getItemLayout={(_, index) => ({ length: 44, offset: (44 + 5) * index, index })}
+              renderItem={({ item, index }) => {
+                const active = liveItem && Store.idOf(liveItem) === Store.idOf(item);
+                return (
+                  <ChannelRow
+                    item={item}
+                    active={active}
+                    isFav={favIds.has(Store.idOf(item))}
+                    onPress={onChannelPress}
+                    onLongPress={onItemLongPress}
+                    // The ACTIVE (currently playing) channel gets preferred
+                    // focus, not always index 0 — same reasoning as the
+                    // category chips above. Falls back to index 0 only when
+                    // nothing is playing yet (fresh open, nothing active).
+                    autoFocus={active || (!liveItem && index === 0)}
+                    innerRef={IS_TV && active ? activeChanCb : undefined}
+                    nextFocusLeft={catFocusHandle}
+                    nextFocusUp={index === 0 ? tabFocusHandle : undefined}
+                  />
+                );
+              }}
+              ListEmptyComponent={<Text style={styles.empty}>{activeCat === FAVS ? t('noFavorites') : activeCat === RECENT ? t('noRecent') : t('nothingHere')}</Text>}
+            />
+          ) : (
+            <FlatList
+              key="grid-list"
+              data={items}
+              keyExtractor={(it) => it.streamId}
+              numColumns={6}
+              // Same unbounded-memory risk as the two lists above (posters
+              // are remote images too, and a VOD category can run into the
+              // thousands) — explicit true rather than relying on whatever
+              // the platform default happens to be.
+              removeClippedSubviews={true}
+              // Each poster pulls a remote image, so a batch of 30 meant 30
+              // simultaneous downloads + decodes — enough to stall a TV box's
+              // CPU for seconds on a big category. Smaller batches keep the UI
+              // responsive and paint the first screenful much sooner.
+              initialNumToRender={12}
+              maxToRenderPerBatch={6}
+              updateCellsBatchingPeriod={60}
+              windowSize={5}
+              contentContainerStyle={{ padding: 10 }}
+              // flex-start: a flex row stretches its children to the tallest one
+              // by default, which let a poster tile grow into a tall empty
+              // column. Each tile should keep its own natural height instead.
+              columnWrapperStyle={{ gap: 8, alignItems: 'flex-start' }}
+              renderItem={({ item, index }) => (
+                <PosterTile
+                  item={item}
+                  isFav={favIds.has(Store.idOf(item))}
+                  onPress={onItemPress}
+                  onLongPress={onItemLongPress}
+                  autoFocus={index === 0}
+                  // Only the FIRST column routes LEFT to the category chip —
+                  // on inner columns LEFT must keep moving within the grid.
+                  nextFocusLeft={index % 6 === 0 ? catFocusHandle : undefined}
+                  // Only the first ROW (indices 0-5 of this 6-column grid)
+                  // routes UP to the active tab pill — lower rows must keep
+                  // moving UP within the grid instead.
+                  nextFocusUp={index < 6 ? tabFocusHandle : undefined}
+                />
+              )}
+              ListEmptyComponent={<Text style={styles.empty}>{activeCat === FAVS ? t('noFavorites') : activeCat === RECENT ? t('noRecent') : t('nothingHere')}</Text>}
+            />
+          )}
+        </View>
+
+        {/* ── MINI PLAYER + EPG — Live TV only ── */}
+        {tab === 'live' ? (
+          <MiniPlayerPanel
+            item={liveItem}
+            player={player}
+            liveUri={liveUri}
+            liveHeaders={liveHeaders}
+            livePlaying={livePlaying}
+            onLiveError={reportLiveError}
+            onLiveLoaded={reportLiveLoaded}
+            focused={isFocused && !miniSuspended}
+            onExpand={expandToFullscreen}
+            onCatchup={() => setCatchupFor(liveItem)}
+            isFav={liveItem ? favIds.has(Store.idOf(liveItem)) : false}
+            onToggleFav={() => liveItem && toggleFav(liveItem)}
+            t={t}
+          />
+        ) : null}
+      </View>
+
+      {/* ── CATCH-UP — past programmes for the selected archive channel ── */}
+      <CatchupModal
+        channel={catchupFor}
+        onClose={() => setCatchupFor(null)}
+        onPlay={(prog) => {
+          const url = Xtream.buildTimeshiftUrl(catchupFor.streamId, prog.start, prog.durationMin);
+          const name = `${catchupFor.name} — ${prog.title}`;
+          setCatchupFor(null);
+          stopLive();
+          // durationSec: a raw .ts timeshift stream carries NO duration
+          // metadata for the player to read (bar showed 0:00/0:00) — but the
+          // EPG knows exactly how long the programme is, so hand it over.
+          navigation.navigate('Player', { url, name, kind: 'catchup', durationSec: prog.durationMin * 60 });
+        }}
+        t={t}
+      />
+    </View>
+  );
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const BLOCK_HOURS = 4; // generic fallback slot size for days with no EPG titles
+
+function startOfDay(ms) { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); }
+
+/**
+ * Catch-up list: past programmes still inside the channel's archive window.
+ * Playback goes through the normal (seekable) player, since a recording is
+ * finite — unlike live.
+ *
+ * Xtream's get_simple_data_table only returns whatever EPG metadata the panel
+ * happens to have cached — in practice often just ~2 days, even when the
+ * server actually KEEPS the full advertised archive (e.g. 7 days) of raw
+ * recorded video. Being fully dependent on that metadata was the bug: a
+ * channel with 7 days of real catch-up only ever showed 2 because that's all
+ * the guide had titles for. Day tabs across the whole window fix it: any day
+ * with EPG titles shows them as before; any day WITHOUT falls back to
+ * generic timeshift time-blocks built directly from the archive window
+ * itself, so the other days become reachable and watchable too — just
+ * without a programme name.
+ */
+function CatchupModal({ channel, onClose, onPlay, t }) {
+  const { width: winW, height: winH } = useWindowDimensions();
+  const [epgList, setEpgList] = useState(null); // null = loading, [] = loaded but empty
+  const [dayIdx, setDayIdx] = useState(0); // 0 = today, 1 = yesterday, …
+
+  // Same fix as the category sidebar's nextFocusLeft: pressing UP from the
+  // program list's TOP row must land on the ACTIVE day chip (the one
+  // actually selected — "Today" by default), not whatever chip Android's
+  // spatial nav decides is geometrically closest. Without this it landed on
+  // some other day entirely, e.g. "07/19" while Today's programs were shown.
+  const [activeDayNode, setActiveDayNode] = useState(null);
+  const activeDayCb = useCallback((n) => { if (n) setActiveDayNode(n); }, []);
+  const dayFocusHandle = IS_TV && activeDayNode ? findNodeHandle(activeDayNode) : undefined;
+
+  useEffect(() => {
+    let alive = true;
+    setEpgList(null);
+    setDayIdx(0);
+    if (!channel?.streamId) return;
+    Xtream.getSimpleDataTable(channel.streamId)
+      .then((data) => {
+        if (!alive) return;
+        const now = Date.now();
+        const windowMs = (channel.tvArchiveDuration || 1) * DAY_MS;
+        const list = ((data && data.epg_listings) || [])
+          .map((p) => {
+            const startMs = Number(p.start_timestamp) * 1000;
+            const stopMs = Number(p.stop_timestamp) * 1000;
+            return {
+              id: String(p.id ?? `${p.start_timestamp}`),
+              title: Xtream.decodeB64(p.title) || '—',
+              start: new Date(startMs),
+              startMs,
+              stopMs,
+              durationMin: Math.max(1, Math.round((stopMs - startMs) / 60000)),
+              generic: false,
+            };
+          })
+          // finished already AND still inside the archive window
+          .filter((p) => p.stopMs && p.stopMs < now && p.startMs > now - windowMs)
+          .sort((a, b) => b.startMs - a.startMs); // newest first
+        setEpgList(list);
+      })
+      .catch(() => { if (alive) setEpgList([]); });
+    return () => { alive = false; };
+  }, [channel?.streamId]);
+
+  if (!channel) return null;
+
+  const archiveDays = Math.max(1, Math.ceil(channel.tvArchiveDuration || 1));
+  const days = Array.from({ length: archiveDays }, (_, i) => i);
+  const now = Date.now();
+  const today0 = startOfDay(now);
+
+  function dayLabel(i) {
+    if (i === 0) return t('catchupToday');
+    if (i === 1) return t('catchupYesterday');
+    return new Date(today0 - i * DAY_MS).toLocaleDateString([], { day: '2-digit', month: '2-digit' });
+  }
+
+  // Programmes for the selected day, from real EPG data if any exist there.
+  const dayStart = today0 - dayIdx * DAY_MS;
+  const dayEnd = dayStart + DAY_MS;
+  const real = (epgList || []).filter((p) => p.startMs >= dayStart && p.startMs < dayEnd);
+
+  // No titled EPG for this day → synthesize fixed time blocks straight from
+  // the archive window so the day is still watchable.
+  let progs = real;
+  if (epgList !== null && real.length === 0) {
+    const blocks = [];
+    for (let h = 0; h < 24; h += BLOCK_HOURS) {
+      const startMs = dayStart + h * 60 * 60 * 1000;
+      const endMs = Math.min(startMs + BLOCK_HOURS * 60 * 60 * 1000, now);
+      if (endMs <= startMs) continue; // block hasn't happened yet (today's future hours)
+      blocks.push({
+        id: 'blk-' + startMs,
+        title: `${new Date(startMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} – ${new Date(endMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+        start: new Date(startMs),
+        startMs,
+        durationMin: Math.round((endMs - startMs) / 60000),
+        generic: true,
+      });
+    }
+    progs = blocks.sort((a, b) => b.startMs - a.startMs);
+  }
+
+  // Plain absolute View, not RN's <Modal> — this app is landscape-locked,
+  // and Modal presents a real second UIViewController, which crashes with
+  // EXC_CRASH/SIGABRT on iOS during orientation negotiation. This overlay
+  // pattern is what the rest of the app already uses (see PlayerScreen's
+  // track/style panels). Explicit window width/height, not
+  // StyleSheet.absoluteFillObject — same reasoning as LivePlayerScreen's
+  // errorOverlay: a flex ancestor here doesn't reliably report its full
+  // measured height back up, which was cropping this backdrop's coverage
+  // instead of dimming the whole screen.
+  return (
+    <Pressable style={[cuStyles.backdrop, { position: 'absolute', top: 0, left: 0, width: winW, height: winH }]} onPress={onClose}>
+        <Pressable style={cuStyles.card} onPress={() => {}}>
+          <View style={cuStyles.head}>
+            <Ionicons name="time-outline" size={15} color={COLORS.gold} />
+            <Text style={cuStyles.title} numberOfLines={1}>{`${t('catchUp')} — ${channel.name}`}</Text>
+            <CloseX onPress={onClose} style={cuStyles.close} />
+          </View>
+          <Text style={cuStyles.sub}>{channel.tvArchiveDuration} {t('daysOfArchive')}</Text>
+
+          {/* Day tabs — the whole point of the fix: every day in the
+              advertised archive window is reachable, not just whichever days
+              the EPG cache happened to have titles for. */}
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={cuStyles.dayRow}>
+            {days.map((i) => (
+              <TVFocusable
+                key={i}
+                style={[cuStyles.dayChip, dayIdx === i && cuStyles.dayChipActive]}
+                focusScale={1}
+                onPress={() => setDayIdx(i)}
+                innerRef={IS_TV && dayIdx === i ? activeDayCb : undefined}
+              >
+                <Text style={[cuStyles.dayChipText, dayIdx === i && cuStyles.dayChipTextActive]}>{dayLabel(i)}</Text>
+              </TVFocusable>
+            ))}
+          </ScrollView>
+
+          {epgList === null ? (
+            <ActivityIndicator color={COLORS.gold} style={{ marginVertical: 24 }} />
+          ) : progs.length === 0 ? (
+            <Text style={cuStyles.empty}>{t('noCatchUp')}</Text>
+          ) : (
+            <>
+              {progs[0]?.generic ? <Text style={cuStyles.genericNote}>{t('catchupNoGuideDay')}</Text> : null}
+              <FlatList
+                data={progs}
+                keyExtractor={(p) => p.id}
+                style={{ maxHeight: 230 }}
+                contentContainerStyle={{ gap: 6, paddingVertical: 6 }}
+                renderItem={({ item: p, index }) => (
+                  <TVFocusable style={cuStyles.row} focusScale={1} onPress={() => onPlay(p)} hasTVPreferredFocus={index === 0} nextFocusUp={index === 0 ? dayFocusHandle : undefined}>
+                    <Text style={cuStyles.when}>
+                      {p.generic ? '' : `${p.start.toLocaleDateString([], { day: '2-digit', month: '2-digit' })}  `}
+                      {p.generic ? '' : p.start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </Text>
+                    <Text style={cuStyles.name} numberOfLines={1}>{p.title}</Text>
+                    <Ionicons name="play" size={13} color={COLORS.gold} />
+                  </TVFocusable>
+                )}
+              />
+            </>
+          )}
+        </Pressable>
+    </Pressable>
+  );
+}
+
+const cuStyles = StyleSheet.create({
+  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', alignItems: 'center', justifyContent: 'center', padding: 24 },
+  card: {
+    width: 460, maxWidth: '100%', backgroundColor: '#0d1420', borderRadius: 14,
+    borderWidth: 1, borderColor: 'rgba(255,192,31,0.25)', padding: 14,
+  },
+  head: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  title: { flex: 1, color: COLORS.text, fontSize: 14, fontWeight: '800' },
+  close: { paddingHorizontal: 6, paddingVertical: 2 },
+  sub: { color: COLORS.muted, fontSize: 11, marginTop: 4, marginBottom: 6 },
+  dayRow: { gap: 7, paddingBottom: 10, paddingHorizontal: 2 },
+  dayChip: { backgroundColor: 'rgba(255,255,255,0.05)', borderRadius: 999, borderWidth: 1, borderColor: COLORS.border, paddingHorizontal: 13, paddingVertical: 6 },
+  dayChipActive: { backgroundColor: COLORS.gold, borderColor: 'transparent' },
+  dayChipText: { color: COLORS.text2, fontWeight: '700', fontSize: 11.5 },
+  dayChipTextActive: { color: '#201500' },
+  genericNote: { color: COLORS.muted, fontSize: 10.5, lineHeight: 15, marginBottom: 4, fontStyle: 'italic' },
+  empty: { color: COLORS.muted, fontSize: 12.5, textAlign: 'center', paddingVertical: 22 },
+  row: {
+    flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: 'rgba(255,255,255,0.04)',
+    borderWidth: 1, borderColor: COLORS.border, borderRadius: 9, paddingVertical: 9, paddingHorizontal: 11,
+    overflow: 'hidden',
+  },
+  when: { color: COLORS.gold, fontSize: 11, fontWeight: '800', width: 92 },
+  name: { flex: 1, color: COLORS.text2, fontSize: 12.5 },
+  play: { color: COLORS.gold, fontSize: 13, fontWeight: '800' },
+});
+
+/** Live-preview panel bound to the shared player + TV guide, docked on the right. */
+function MiniPlayerPanel({ item, player, liveUri, liveHeaders, livePlaying, onLiveError, onLiveLoaded, focused, onExpand, onCatchup, isFav, onToggleFav, t }) {
+  const [guide, setGuide] = useState(null);
+
+  useEffect(() => {
+    let alive = true;
+    setGuide(null);
+    if (!item?.streamId) return;
+    Xtream.getShortEpg(item.streamId)
+      .then((data) => {
+        if (!alive) return;
+        const now = Date.now();
+        const progs = ((data && data.epg_listings) || [])
+          .map((p) => {
+            const startMs = Number(p.start_timestamp) * 1000;
+            const stopMs = Number(p.stop_timestamp) * 1000;
+            return { startMs, stopMs, title: Xtream.decodeB64(p.title) };
+          })
+          // Guide shows what's on NOW + what's coming — never finished programmes.
+          .filter((p) => !p.stopMs || p.stopMs > now)
+          .sort((a, b) => a.startMs - b.startMs)
+          .slice(0, 6);
+        setGuide(progs.map((p) => {
+          const onNow = p.startMs <= now && p.stopMs > now;
+          return {
+            time: onNow ? 'NOW' : (p.startMs ? new Date(p.startMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''),
+            title: p.title,
+            now: onNow,
+          };
+        }));
+      })
+      .catch(() => { if (alive) setGuide([]); });
+    return () => { alive = false; };
+  }, [item?.streamId]);
+
+  return (
+    <View style={miniStyles.panel}>
+      <TVFocusable activeOpacity={0.85} style={miniStyles.videoBox} onPress={onExpand} disabled={!item}>
+        {item && (!IS_VLC || focused) ? (
+          // key flips when the screen refocuses (returning from fullscreen) so the
+          // VideoView re-attaches the shared player's surface — otherwise the mini
+          // view stays black while audio keeps playing.
+          //
+          // iOS/VLC additionally UNMOUNTS the mini player entirely while this
+          // screen isn't focused (`!IS_VLC || focused`): unlike Android's
+          // shared expo-video player (one player object, many views, ONE
+          // stream connection), every mounted <VLCPlayer> is its own player
+          // holding its own connection to the panel. With fullscreen open on
+          // top, Browse stays mounted underneath — so mini + fullscreen were
+          // TWO simultaneous connections to the same channel, and panels
+          // with a 1-connection limit refused the second: fullscreen showed
+          // black until closing it freed the mini's connection. Only one VLC
+          // instance may ever be live at a time; remounting on refocus
+          // reconnects the mini (the documented trade-off on this platform).
+          <LiveVideoView key={`mini-${focused}`} player={player} uri={liveUri} headers={liveHeaders} playing={livePlaying} onError={onLiveError} onLoad={onLiveLoaded} style={StyleSheet.absoluteFill} contentFit="cover" />
+        ) : (
+          <View style={miniStyles.videoPh}><Ionicons name="radio-outline" size={22} color={COLORS.muted} /></View>
+        )}
+        {item && !IS_TV ? (
+          // Phone only: floating overlay on the video (fine for touch; a D-pad
+          // can't reach a button nested inside another focusable region, so TV
+          // gets its own inline favorite button below instead).
+          <TouchableOpacity style={miniStyles.favBtn} onPress={onToggleFav}>
+            <Ionicons name={isFav ? 'star' : 'star-outline'} size={19} color={isFav ? COLORS.gold : '#fff'} />
+          </TouchableOpacity>
+        ) : null}
+        {item ? (
+          <View style={miniStyles.expandHint}><Text style={miniStyles.expandHintText}>⛶ {t('fullscreen')}</Text></View>
+        ) : (
+          <View style={miniStyles.pickHint}><Text style={miniStyles.pickHintText}>{t('selectChannel')}</Text></View>
+        )}
+      </TVFocusable>
+
+      {item ? (
+        <View style={miniStyles.nameRow}>
+          <Text style={miniStyles.channelName} numberOfLines={1}>{item.name}</Text>
+          {IS_TV ? (
+            <TVFocusable style={miniStyles.favInline} onPress={onToggleFav}>
+              <Ionicons name={isFav ? 'star' : 'star-outline'} size={16} color={isFav ? COLORS.gold : '#fff'} />
+            </TVFocusable>
+          ) : null}
+          {item.tvArchive ? (
+            <TVFocusable style={[miniStyles.catchupBtn, { flexDirection: 'row', alignItems: 'center', gap: 4 }]} onPress={onCatchup}>
+              {/* Icon is a separate sibling from the Text, never a second
+                  child WITHIN the same Text node — that multi-child form is
+                  what intermittently dropped the label after a language
+                  switch re-render on Android TV (see the Settings tab pills'
+                  fix for the same bug). A plain View row sidesteps it. */}
+              <Ionicons name="time-outline" size={10} color={COLORS.gold} />
+              <Text style={miniStyles.catchupText}>{t('catchUp')}</Text>
+            </TVFocusable>
+          ) : null}
+          <Text style={miniStyles.liveTag}>● {t('live')}</Text>
+        </View>
+      ) : null}
+
+      {item ? (
+        <View style={miniStyles.guide}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 8 }}>
+            <Ionicons name="calendar-outline" size={11} color={COLORS.gold} />
+            <Text style={[miniStyles.guideLabel, { marginBottom: 0 }]}>{t('tvGuide')}</Text>
+          </View>
+          {guide === null ? (
+            <ActivityIndicator color={COLORS.gold} size="small" style={{ marginTop: 8 }} />
+          ) : guide.length === 0 ? (
+            <Text style={miniStyles.guideEmpty}>{t('noGuide')}</Text>
+          ) : (
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {guide.map((p, i) => (
+                <View key={i} style={[miniStyles.guideRow, p.now && miniStyles.guideRowNow]}>
+                  <Text style={[miniStyles.guideTime, p.now && { color: COLORS.gold }]}>{p.time}</Text>
+                  <Text style={miniStyles.guideTitle} numberOfLines={1}>{p.title}</Text>
+                </View>
+              ))}
+            </ScrollView>
+          )}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+const miniStyles = StyleSheet.create({
+  // No background — Windows' .preview-panel doesn't paint one either, so the
+  // living background carries straight through. The gold seam stays as the
+  // divider.
+  panel: { flex: 2, borderLeftWidth: 1, borderLeftColor: 'rgba(255,184,0,0.18)', padding: 14 },
+  // ~50% of the panel height for the video; the rest is the scrollable EPG.
+  videoBox: { width: '100%', height: '48%', backgroundColor: '#000', borderRadius: 12, overflow: 'hidden', borderWidth: 1, borderColor: 'rgba(255,192,31,0.25)' },
+  videoPh: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,.04)' },
+  // Same glass-and-gold circle recipe as the fullscreen player's CH buttons,
+  // so the floating favorite reads as a designed control, not a stray glyph.
+  favBtn: {
+    position: 'absolute', top: 8, right: 8, width: 36, height: 36, borderRadius: 18,
+    alignItems: 'center', justifyContent: 'center',
+    backgroundColor: 'rgba(8,12,18,0.72)', borderWidth: 1.5, borderColor: 'rgba(255,192,31,0.55)',
+    shadowColor: COLORS.gold, shadowOpacity: 0.3, shadowRadius: 8, shadowOffset: { width: 0, height: 0 }, elevation: 5,
+  },
+  // includeFontPadding:false — Android pads text glyphs below the baseline,
+  // which is what pushed the star visibly off-center inside its circle.
+  favIcon: { color: '#fff', fontSize: 19, includeFontPadding: false, textAlign: 'center' },
+  favInline: { width: 30, height: 26, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  fav: { color: '#fff', fontSize: 18 },
+  expandHint: { position: 'absolute', bottom: 8, right: 8, backgroundColor: 'rgba(0,0,0,.65)', borderRadius: 7, paddingHorizontal: 9, paddingVertical: 4 },
+  expandHintText: { color: '#fff', fontSize: 11.5, fontWeight: '700' },
+  pickHint: { position: 'absolute', bottom: 8, left: 8, right: 8, alignItems: 'center' },
+  pickHintText: { color: COLORS.text2, fontSize: 12, fontWeight: '600' },
+  nameRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 9 },
+  channelName: { color: COLORS.text, fontWeight: '800', fontSize: 14, flex: 1 },
+  catchupBtn: { backgroundColor: 'rgba(255,192,31,0.12)', borderWidth: 1, borderColor: 'rgba(255,192,31,0.35)', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
+  catchupText: { color: COLORS.gold, fontSize: 10, fontWeight: '800' },
+  liveTag: { color: COLORS.red, fontWeight: '800', fontSize: 10, letterSpacing: 0.5 },
+  guide: { marginTop: 10, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.08)', paddingTop: 9, flex: 1 },
+  guideLabel: { color: COLORS.gold, fontSize: 11, fontWeight: '800', letterSpacing: 1, textTransform: 'uppercase', marginBottom: 8 },
+  guideEmpty: { color: COLORS.muted, fontSize: 12 },
+  guideRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6, paddingHorizontal: 9, borderRadius: 8, backgroundColor: 'rgba(255,255,255,.03)', borderWidth: 1, borderColor: COLORS.border, marginBottom: 5 },
+  guideRowNow: { backgroundColor: 'rgba(255,184,0,.1)', borderColor: 'rgba(255,184,0,.35)' },
+  guideTime: { color: COLORS.muted, fontSize: 11, fontWeight: '800', width: 52 },
+  guideTitle: { color: COLORS.text2, fontSize: 12, flex: 1 },
+});
+
+const styles = StyleSheet.create({
+  wrap: { flex: 1, flexDirection: 'column', backgroundColor: '#060a12' },
+
+  topBar: {
+    flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14, paddingVertical: 7,
+    borderBottomWidth: 1, borderBottomColor: 'rgba(255,192,31,0.16)', backgroundColor: 'rgba(6,10,18,0.85)',
+  },
+  brand: { flexDirection: 'row', alignItems: 'baseline' },
+  brandDpx: { color: COLORS.gold, fontWeight: '900', fontSize: 16, letterSpacing: 1 },
+  brandPlayer: { color: COLORS.text, fontWeight: '300', fontSize: 13, letterSpacing: 2 },
+  tabPipe: { width: 1, height: 18, backgroundColor: 'rgba(255,255,255,0.12)' },
+  tabRow: { flexDirection: 'row', gap: 6, flex: 1 },
+  tabBtn: { paddingVertical: 6, paddingHorizontal: 15, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.05)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' },
+  tabBtnActive: { backgroundColor: COLORS.gold, borderColor: 'transparent' },
+  tabBtnText: { color: COLORS.text2, fontSize: 12.5, fontWeight: '700', letterSpacing: 0.4 },
+  tabBtnTextActive: { color: '#201500' },
+  searchWrap: {
+    flexDirection: 'row', alignItems: 'center', width: 200, backgroundColor: 'rgba(0,0,0,0.35)',
+    borderRadius: 999, borderWidth: 1, borderColor: 'rgba(255,192,31,0.22)', paddingHorizontal: 11,
+  },
+  searchIco: { fontSize: 11, marginRight: 5 },
+  search: { flex: 1, paddingVertical: 6, color: COLORS.text, fontSize: 12 },
+
+  // Transparent, like Windows' .main-body / .sidebar-cats / .content-area —
+  // none of them paint a background, which is the whole reason the living
+  // background reads across the page there. Ours used to paint every panel
+  // opaque #070c16 "so the background isn't recomposited under scrolling
+  // lists", which did hide it completely — and hid the texture with it. The
+  // background is a single static memoized layer, so compositing it under a
+  // list is cheap; the real scroll wins came from elsewhere (memoized rows,
+  // no per-frame focus shadows, one view per row instead of two).
+  mainBody: { flex: 1, flexDirection: 'row' },
+  sidebar: { borderRightWidth: 1, borderRightColor: COLORS.border },
+  sidebarLive: { flex: 1.05 },    // Live TV: categories : channels : mini-player (wider cats now numbers are gone)
+  sidebarGrid: { width: 210 },    // Movies/Series: fixed, wide enough for full names
+  // Fixed height (was auto-sizing from content) so every row is IDENTICAL
+  // whether or not its count has loaded yet — the sidebar FlatList can then
+  // use getItemLayout below instead of measuring each row, which was the
+  // single biggest lever for scroll smoothness on weak hardware (same trick
+  // the live channel list already used). A row that resizes the instant its
+  // background-prefetched count arrives also visibly jumped under your
+  // thumb/focus while scrolling — reserving the space fixes that too.
+  catChip: { height: CAT_CHIP_HEIGHT, justifyContent: 'center', backgroundColor: COLORS.card, borderRadius: 9, borderWidth: 1, borderColor: COLORS.border, paddingHorizontal: 10 },
+  catChipActive: { backgroundColor: COLORS.gold, borderColor: 'transparent' },
+  catChipLocked: { borderColor: 'rgba(240,82,75,.25)' },
+  catNameRow: { flexDirection: 'row', alignItems: 'center' },
+  catNameIcon: { marginRight: 4 },
+  catName: { flexShrink: 1, color: COLORS.text, fontSize: 12, fontWeight: '700' },
+  catTotal: { color: COLORS.muted, fontSize: 10, marginTop: 2, fontWeight: '600' },
+  catTotalHidden: { opacity: 0 },
+  catTextActive: { color: '#201500' },
+
+  content: { flex: 1 },
+  contentLive: { flex: 1.2, borderRightWidth: 1, borderRightColor: COLORS.border }, // Live TV: categories:channels:mini-player ≈ 20:30:50
+  contentLoading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  row: {
+    flexDirection: 'row', alignItems: 'center', gap: 9, backgroundColor: COLORS.card, borderRadius: 8,
+    borderWidth: 1, borderColor: COLORS.border, paddingVertical: 6, paddingHorizontal: 9, height: 44,
+  },
+  rowActive: { backgroundColor: COLORS.gold, borderColor: 'transparent' },
+  // A solid white tile made transparent-white logo artwork (the vast
+  // majority of channel logos) invisible against it. A neutral translucent
+  // slate tile sits between black and white, so both light and dark logos
+  // stay visible instead of only colored ones.
+  logo: { width: 28, height: 28, borderRadius: 6, backgroundColor: 'rgba(230,235,245,0.12)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)', padding: 2 },
+  logoPh: { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,.06)' },
+  rowName: { color: COLORS.text, fontSize: 12.5, fontWeight: '600', flex: 1 },
+  playingBadge: {
+    width: 20, height: 20, borderRadius: 10, backgroundColor: 'rgba(32,21,0,0.85)',
+    alignItems: 'center', justifyContent: 'center',
+  },
+  playingTri: { color: COLORS.gold, fontSize: 9, includeFontPadding: false, textAlign: 'center', marginLeft: 1 },
+  catchupDot: { fontSize: 11 },
+  rowFavStar: { color: COLORS.gold, fontSize: 12, marginLeft: 4 },
+  // borderRadius here (matching posterImg's) so the TVFocusable gold focus
+  // border traces the same rounded shape as the image inside instead of
+  // framing it with a sharp square.
+  poster: { flex: 1 / 6, marginBottom: 8, borderRadius: 8 },
+  posterImg: { width: '100%', aspectRatio: 2 / 3, borderRadius: 8, backgroundColor: COLORS.bg2 },
+  posterStar: { position: 'absolute', top: 3, right: 6, color: COLORS.gold, fontSize: 12 },
+  posterName: { color: COLORS.text2, fontSize: 9.5, marginTop: 3, lineHeight: 12 },
+  empty: { color: COLORS.muted, textAlign: 'center', marginTop: 30, paddingHorizontal: 20, fontSize: 12 },
+});
