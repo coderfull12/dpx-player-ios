@@ -92,7 +92,10 @@ export function PlaybackProvider({ children }) {
     lastLiveRef.current = item;
     setLiveItem(item);
     if (list) setLiveList(list);
-    if (sameChannel && !playError && (!IS_VLC || liveLoadedRef.current)) return;
+    const willSkip = sameChannel && !playError && (!IS_VLC || liveLoadedRef.current);
+    console.log('[DPX live] playLive', item.name, 'sameChannel=', sameChannel, 'playError=', playError,
+      'liveLoaded=', liveLoadedRef.current, '=> willSkip=', willSkip);
+    if (willSkip) return;
     setPlayError(false);
     liveLoadedRef.current = false;
     retryRef.current = { streamId: item.streamId, remaining: FALLBACK_EXTS.filter((e) => e !== extOf(item.url)) };
@@ -100,6 +103,7 @@ export function PlaybackProvider({ children }) {
     // calls — the panel needs to see the same User-Agent on both.
     const headers = { 'User-Agent': USER_AGENT };
     if (IS_VLC) {
+      console.log('[DPX live] setting liveUri to', item.url);
       setLiveUri(item.url);
       setLiveHeaders(headers);
       setLivePlaying(true);
@@ -109,7 +113,7 @@ export function PlaybackProvider({ children }) {
     }
   }
 
-  function reportLiveLoaded() { liveLoadedRef.current = true; }
+  function reportLiveLoaded() { console.log('[DPX live] reportLiveLoaded fired'); liveLoadedRef.current = true; }
 
   // Playback-error fallback chain: a channel that fails to decode on its
   // first-choice container gets retried on the next one automatically before
@@ -138,12 +142,14 @@ export function PlaybackProvider({ children }) {
 
   function reportLiveError() {
     const item = liveItemRef.current;
+    console.log('[DPX live] reportLiveError fired for', item?.name);
     if (!item?.streamId) return;
     const retry = retryRef.current;
     if (retry.streamId !== item.streamId) return; // stale event from a channel we've already left
-    if (!retry.remaining.length) { setPlayError(true); return; }
+    if (!retry.remaining.length) { console.log('[DPX live] out of fallbacks, showing playError'); setPlayError(true); return; }
     const ext = retry.remaining.shift();
     liveLoadedRef.current = false;
+    console.log('[DPX live] retrying with ext', ext);
     setLiveUri(Xtream.buildLiveUrlWithExt(item.streamId, ext));
     setLiveHeaders({ 'User-Agent': USER_AGENT });
     setLivePlaying(true);

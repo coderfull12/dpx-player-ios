@@ -63,14 +63,49 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   // silently overrode it). That's why channels played with subtitles nobody
   // selected. Re-asserting the CURRENT selection right when onLoad reports
   // the tracks wins that race — same recipe PlayerScreen uses for VOD.
+  //
+  // Deliberately NOT synchronous with onLoad, though: enforcing a track
+  // switch that early — right as a freshly (re)created player is only just
+  // starting to output frames — can make libVLC reopen/re-sync its demuxer
+  // (confirmed on PlayerScreen: it was resetting the movie to 0:00 and
+  // dropping the subtitle selection it was trying to restore). A short delay
+  // lets the player genuinely settle first.
   const vlcRef = useRef(null);
+  const enforceTrackTimer = useRef(null);
+  // BUG FOUND: the delayed enforcement below used to close over
+  // subtitleTrackId/audioTrackId at the moment the timer was SCHEDULED —
+  // but `onLoad(e)` runs synchronously right after scheduling it, and for
+  // live that call is `onVlcLiveLoad`, which immediately resets
+  // curAudioTrack/curSubtitleTrack to the NEW channel's defaults. So by the
+  // time the delayed timer actually fired 400ms later, it was forcing the
+  // PREVIOUS channel's stale track ids onto the freshly-loaded stream —
+  // a very plausible cause of exactly the "channel sometimes stays black on
+  // first open" symptom (an id from a different stream's track list handed
+  // to a demuxer that just started). Reading from a ref that's updated every
+  // render (not the closure) guarantees the timer always uses whatever the
+  // CURRENT channel's actual selection is by the time it fires.
+  const idsRef = useRef({ subtitleTrackId, audioTrackId });
+  idsRef.current = { subtitleTrackId, audioTrackId };
   function handleLoad(e) {
-    vlcRef.current?.setNativeProps({
-      textTrack: subtitleTrackId != null ? subtitleTrackId : -1,
-      ...(audioTrackId != null ? { audioTrack: audioTrackId } : {}),
-    });
+    clearTimeout(enforceTrackTimer.current);
+    enforceTrackTimer.current = setTimeout(() => {
+      const ids = idsRef.current;
+      // desiredTextTrack/desiredAudioTrack additionally trigger the native
+      // patch's OWN retry schedule (RCTVLCPlayer.m's
+      // scheduleTrackEnforcement) — confirmed on PlayerScreen that a single
+      // JS-driven re-assert (even repeated) can still lose to whatever
+      // overrides it natively; the native-side retry has no dependency on
+      // JS/bridge timing at all. Plain textTrack/audioTrack stay too, for a
+      // binary built before this native addition.
+      vlcRef.current?.setNativeProps({
+        textTrack: ids.subtitleTrackId != null ? ids.subtitleTrackId : -1,
+        desiredTextTrack: ids.subtitleTrackId != null ? ids.subtitleTrackId : -1,
+        ...(ids.audioTrackId != null ? { audioTrack: ids.audioTrackId, desiredAudioTrack: ids.audioTrackId } : {}),
+      });
+    }, 400);
     if (onLoad) onLoad(e);
   }
+  React.useEffect(() => () => clearTimeout(enforceTrackTimer.current), []);
 
   if (!IS_VLC) {
     return player ? (

@@ -151,6 +151,17 @@ export default function PlayerScreen({ route, navigation }) {
     });
   }
   const startedSeek = useRef(false);
+  // POSITION (not id, not name) of the user's chosen tracks — the one thing
+  // that's actually deterministic for the same file re-parsed after a
+  // style-change reload. VLC track ids are only valid within one player
+  // instance's lifetime, and names are frequently empty/generic on
+  // [MULTI-SUB]-style releases (two different language tracks can share the
+  // same non-descriptive name, causing a name-match to silently land on the
+  // WRONG language) — libVLC enumerates a given container's tracks in the
+  // same declared order every time, so "the Nth subtitle track" reliably
+  // means the same actual stream both before and after the reload.
+  const curAudioTrackIndexRef = useRef(0);
+  const curSubtitleTrackIndexRef = useRef(-1); // -1 = off
   const lastPos = useRef(0);
   const lastDur = useRef(0);
   const hideTimer = useRef(null);
@@ -291,27 +302,69 @@ export default function PlayerScreen({ route, navigation }) {
     setSubtitleTracks(sub);
     // Default selection: first audio track, subtitles off.
     setCurAudioTrack((prev) => prev || aud[0] || null);
-    // ENFORCE that selection natively, right now. libVLC auto-enables the
-    // first subtitle track the moment it discovers a stream's tracks —
-    // which is AFTER mount, so nothing set earlier could stick. This is why
-    // movies/series played with subtitles nobody selected (worst on
-    // [MULTI-SUB] files). Re-asserting here — the exact moment the tracks
-    // exist — wins that race; it also restores the user's chosen tracks
-    // after a subtitle-style reload recreates the player.
-    const chosenAudio = curAudioTrack || aud[0] || null;
+    // ENFORCE that selection natively — libVLC auto-enables the first
+    // subtitle track the moment it discovers a stream's tracks (nothing set
+    // earlier could stick), and after a style reload the player is a
+    // brand-new instance that needs the user's tracks restored. BUT doing
+    // this immediately, synchronously with onLoad, was itself an earlier bug:
+    // forcing a track switch that early — right as a freshly reloaded player
+    // is only just starting to output frames — can make libVLC reopen/
+    // re-sync its demuxer, which threw away the subtitle selection AND reset
+    // playback to 0:00. Fixed by waiting a beat so the player has genuinely
+    // settled first (same reasoning as ensurePlaying's retry delays).
+    //
+    // Matching the OLD selection against the NEW track list by id or name
+    // both turned out unreliable: id is only valid within one player
+    // instance's lifetime, and [MULTI-SUB]-style releases frequently give
+    // multiple different-language tracks the same empty/generic name, so a
+    // name match can land on the wrong language. curAudioTrackIndexRef/
+    // curSubtitleTrackIndexRef instead remember the track's POSITION,
+    // recorded at selection time — libVLC enumerates one container's tracks
+    // in the same declared order every time it's parsed, so "the Nth
+    // subtitle track" reliably means the same actual language both before
+    // and after the reload.
+    // Confirmed via live device logging that a JS-driven re-assert — even
+    // repeated 5x over 2.4s, always computing the right track — still
+    // sometimes lost to whatever is overriding it natively. That rules out
+    // JS timing/matching as the cause; the retry now lives in the NATIVE
+    // patch itself (desiredTextTrack/desiredAudioTrack — see
+    // RCTVLCPlayer.m's scheduleTrackEnforcement), which re-applies the
+    // selection on its own schedule with no dependency on the RN bridge or
+    // JS timers at all. Still also sending the plain textTrack/audioTrack
+    // once here for backward compatibility with a binary built before this
+    // native addition (an unrecognized prop is just silently ignored, so
+    // this is harmless once every installed build has it).
+    const freshAudio0 = aud[curAudioTrackIndexRef.current] || aud[0] || null;
+    const freshSub0 = curSubtitleTrackIndexRef.current >= 0 ? (sub[curSubtitleTrackIndexRef.current] || null) : null;
     vlcRef.current?.setNativeProps({
-      textTrack: curSubtitleTrack ? curSubtitleTrack.id : -1,
-      ...(chosenAudio ? { audioTrack: chosenAudio.id } : {}),
+      textTrack: freshSub0 ? freshSub0.id : -1,
+      desiredTextTrack: freshSub0 ? freshSub0.id : -1,
+      ...(freshAudio0 ? { audioTrack: freshAudio0.id, desiredAudioTrack: freshAudio0.id } : {}),
     });
-    if (pendingStyleResume.current != null && info?.duration) {
+    // Both seeks below send seekTime (absolute ms — see seekPlayerTo's
+    // comment) AND the older fraction-based `seek`, together. seekTime is a
+    // NEW native prop this session added; if the currently-installed binary
+    // predates it, react-native silently drops an unrecognized prop and
+    // seeking would otherwise do nothing at all. Sending both means whichever
+    // one the installed build actually understands takes effect — harmless
+    // once every build has the new native code, since seek's isSeekable gate
+    // usually holds for regular VOD anyway.
+    const knownDurationMs = info?.duration || (duration ? duration * 1000 : 0);
+    if (pendingStyleResume.current != null) {
       const target = pendingStyleResume.current;
       pendingStyleResume.current = null;
       startedSeek.current = true;
-      vlcRef.current?.seek(target / (info.duration / 1000));
+      vlcRef.current?.setNativeProps({
+        seekTime: Math.max(0, Math.round(target * 1000)),
+        ...(knownDurationMs ? { seek: Math.max(0, Math.min(1, (target * 1000) / knownDurationMs)) } : {}),
+      });
       setCurrentTime(target);
-    } else if (!startedSeek.current && startPosition && (kind === 'movie' || kind === 'episode') && info?.duration) {
+    } else if (!startedSeek.current && startPosition && (kind === 'movie' || kind === 'episode')) {
       startedSeek.current = true;
-      vlcRef.current?.seek(startPosition / (info.duration / 1000));
+      vlcRef.current?.setNativeProps({
+        seekTime: Math.max(0, Math.round(startPosition * 1000)),
+        ...(knownDurationMs ? { seek: Math.max(0, Math.min(1, (startPosition * 1000) / knownDurationMs)) } : {}),
+      });
     }
     // Initial start is handled natively now (the play() readiness gate in
     // the library patch), so this isn't load-bearing for first playback any
@@ -498,6 +551,7 @@ export default function PlayerScreen({ route, navigation }) {
     if (IS_VLC) vlcRef.current?.setNativeProps({ audioTrack: track?.id });
     else player.audioTrack = track;
     setCurAudioTrack(track);
+    curAudioTrackIndexRef.current = audioTracks.indexOf(track);
     setTrackPanel(null);
     bumpControls();
   }
@@ -505,6 +559,7 @@ export default function PlayerScreen({ route, navigation }) {
     if (IS_VLC) vlcRef.current?.setNativeProps({ textTrack: track ? track.id : -1 });
     else player.subtitleTrack = track;
     setCurSubtitleTrack(track);
+    curSubtitleTrackIndexRef.current = track ? subtitleTracks.indexOf(track) : -1;
     setTrackPanel(null);
     bumpControls();
   }
@@ -556,7 +611,17 @@ export default function PlayerScreen({ route, navigation }) {
   function seekPlayerTo(target) {
     if (IS_VLC) {
       if (!duration) return;
-      vlcRef.current?.seek(Math.max(0, Math.min(1, target / duration)));
+      // Sends BOTH the new absolute-time seekTime and the older fraction-
+      // based seek. seekTime doesn't need libVLC's own isSeekable/duration
+      // to be known (fixes catch-up, which never reports either) — but it's
+      // a NEW native prop this session added, so an installed binary built
+      // before that change would silently ignore it and seeking would do
+      // nothing at all. Including the old `seek` fraction too means
+      // whichever the running build actually supports takes effect.
+      vlcRef.current?.setNativeProps({
+        seekTime: Math.max(0, Math.round(target * 1000)),
+        seek: Math.max(0, Math.min(1, target / duration)),
+      });
       // A seek frequently drops VLC into a brief pause; make sure it comes
       // back on its own (covers the case where it pauses without even
       // emitting onVlcPaused). No-op if it never actually paused.

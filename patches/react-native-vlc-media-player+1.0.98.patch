@@ -1,8 +1,32 @@
+diff --git a/node_modules/react-native-vlc-media-player/VLCPlayer.js b/node_modules/react-native-vlc-media-player/VLCPlayer.js
+index 9b91442..37b10e6 100644
+--- a/node_modules/react-native-vlc-media-player/VLCPlayer.js
++++ b/node_modules/react-native-vlc-media-player/VLCPlayer.js
+@@ -171,7 +171,18 @@ export default class VLCPlayer extends Component {
+     /* const {
+      source
+      } = this.props;*/
+-    const source = resolveAssetSource(this.props.source) || {};
++    // Shallow-cloned (including initOptions) — resolveAssetSource returns
++    // the SAME object for a plain {uri, initOptions} source (only numeric
++    // require()'d assets get transformed), and this method mutates it
++    // in place a few lines below. That's the app's OWN memoized `source`
++    // prop object, and React Native deep-freezes prop objects in DEV builds
++    // to catch exactly this kind of accidental mutation — production
++    // builds silently tolerate it, but a dev/Metro-connected session
++    // (e.g. testing over a tunnel) throws "attempted to set key on an
++    // object that ... has been frozen" the instant this runs. Cloning here
++    // means any mutation lands on a fresh object, never the frozen prop.
++    const resolved = resolveAssetSource(this.props.source) || {};
++    const source = { ...resolved, initOptions: resolved.initOptions ? [...resolved.initOptions] : [] };
+ 
+     let uri = source.uri || "";
+     if (uri && uri.match(/^\//)) {
 diff --git a/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m b/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m
-index 54e29ee..025232c 100644
+index 54e29ee..33274f4 100644
 --- a/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m
 +++ b/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m
-@@ -34,6 +34,20 @@ static NSString *const playbackRate = @"rate";
+@@ -34,12 +34,41 @@ static NSString *const playbackRate = @"rate";
      BOOL _paused;
      BOOL _autoplay;
      BOOL _acceptInvalidCertificates;
@@ -20,10 +44,31 @@ index 54e29ee..025232c 100644
 +    // of rebuilding a whole libVLC core per zap.
 +    int _lastInitType;
 +    NSDictionary * _lastInitOptions;
++    // Desired track selection, enforced natively over several seconds — see
++    // setDesiredTextTrack:/setDesiredAudioTrack: below. JS-side confirmed
++    // (via logging) that it was correctly telling native "use track 3"
++    // repeatedly, and it still didn't stick — meaning setCurrentVideoSub-
++    // TitleIndex: alone isn't reliable for this library/stream combination
++    // (28-track multi-sub file), for reasons invisible from the JS side.
++    // Retrying from WITHIN native code removes any dependency on the RN
++    // bridge/JS timer timing entirely.
++    int _desiredTextTrack;
++    int _desiredAudioTrack;
++    int _trackEnforceGeneration; // bumped on every new desired value / new source, so old scheduled retries can detect they're stale and stop
  }
  
  - (instancetype)initWithEventDispatcher:(RCTEventDispatcher *)eventDispatcher
-@@ -68,39 +82,107 @@ static NSString *const playbackRate = @"rate";
+ {
+     if ((self = [super init])) {
+         _eventDispatcher = eventDispatcher;
++        // -2 = "no desired track set yet" (0 is a valid real track index, so
++        // it can't double as the sentinel).
++        _desiredTextTrack = -2;
++        _desiredAudioTrack = -2;
+ 
+         [[NSNotificationCenter defaultCenter] addObserver:self
+                                                  selector:@selector(applicationWillResignActive:)
+@@ -68,39 +97,114 @@ static NSString *const playbackRate = @"rate";
          [self play];
  }
  
@@ -96,6 +141,13 @@ index 54e29ee..025232c 100644
  
 +- (void)setSource:(NSDictionary *)source
 +{
++    // A new source (channel switch or subtitle-style reload) invalidates any
++    // in-flight native track-enforcement schedule from the PREVIOUS media —
++    // otherwise a leftover retry could reapply an old channel's track index
++    // onto a freshly loaded, unrelated one. JS re-asserts desiredTextTrack/
++    // desiredAudioTrack for the new load anyway (which reschedules with a
++    // fresh generation), this just guarantees the stale one can't win a race.
++    _trackEnforceGeneration++;
      // [bavv edit start]
      NSString* uriString = [source objectForKey:@"uri"];
      NSURL* uri = [NSURL URLWithString:uriString];
@@ -129,7 +181,7 @@ index 54e29ee..025232c 100644
 +    }
 +
 +    _videoInfo = nil;
- 
+     
      // Get acceptInvalidCertificates from source
 -    _acceptInvalidCertificates = [[source objectForKey:@"acceptInvalidCertificates"] boolValue];
 +    _acceptInvalidCertificates = accept;
@@ -139,7 +191,7 @@ index 54e29ee..025232c 100644
  
      if (initType == 1) {
          _player = [[VLCMediaPlayer alloc] init];
-@@ -113,8 +195,20 @@ static NSString *const playbackRate = @"rate";
+@@ -113,8 +217,20 @@ static NSString *const playbackRate = @"rate";
  
      VLCLibrary *library = _player.libraryInstance;
  
@@ -161,7 +213,7 @@ index 54e29ee..025232c 100644
      library.loggers = @[consoleLogger];
  
      // Create dialog provider with custom UI to handle dialogs programmatically
-@@ -122,10 +216,14 @@ static NSString *const playbackRate = @"rate";
+@@ -122,10 +238,14 @@ static NSString *const playbackRate = @"rate";
      self.dialogProvider.customRenderer = self;
      _player.media = [VLCMedia mediaWithURL:uri];
  
@@ -179,7 +231,71 @@ index 54e29ee..025232c 100644
  }
  
  - (void)setAutoplay:(BOOL)autoplay
-@@ -398,10 +496,21 @@ static NSString *const playbackRate = @"rate";
+@@ -352,6 +472,22 @@ static NSString *const playbackRate = @"rate";
+     }
+ }
+ 
++// Absolute-time seek in milliseconds, gated on the player merely EXISTING —
++// deliberately not on isSeekable like setSeek: above. isSeekable reflects
++// whether libVLC itself has resolved a total duration/length for the
++// stream, which raw catch-up/timeshift .ts endpoints never report (there's
++// no duration in a live-style transport stream) — so setSeek: silently
++// no-ops for them even though the app KNOWS the real duration from the
++// EPG and the underlying HTTP endpoint may perfectly well support Range
++// requests. setTime: operates on a byte/stream offset directly and doesn't
++// consult isSeekable, so it can still succeed there.
++- (void)setSeekTime:(int)ms
++{
++    if (_player && ms >= 0) {
++        [_player setTime:[VLCTime timeWithInt:ms]];
++    }
++}
++
+ - (void)setSnapshotPath:(NSString*)path
+ {
+     if (_player)
+@@ -373,6 +509,40 @@ static NSString *const playbackRate = @"rate";
+     [_player setCurrentVideoSubTitleIndex:track];
+ }
+ 
++// Native-side resilient track enforcement (see the ivar comment). JS calls
++// these ONCE per desired selection (not repeatedly) — this schedules its own
++// retry chain entirely in native code, at 0.4/0.8/1.3/2/3/4.5/6s, generation-
++// gated so an OLDER schedule (a previous style change, or a channel switch)
++// can never clobber a NEWER one that superseded it before it finished.
++- (void)setDesiredTextTrack:(int)track
++{
++    _desiredTextTrack = track;
++    [self scheduleTrackEnforcement];
++}
++
++- (void)setDesiredAudioTrack:(int)track
++{
++    _desiredAudioTrack = track;
++    [self scheduleTrackEnforcement];
++}
++
++- (void)scheduleTrackEnforcement
++{
++    int generation = ++_trackEnforceGeneration;
++    NSArray<NSNumber *> *delaysMs = @[@200, @400, @800, @1300, @2000, @3000, @4500, @6000];
++    for (NSNumber *delay in delaysMs) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([delay doubleValue] * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
++            if (generation != self->_trackEnforceGeneration || !self->_player) return;
++            if (self->_desiredTextTrack != -2) {
++                [self->_player setCurrentVideoSubTitleIndex:self->_desiredTextTrack];
++            }
++            if (self->_desiredAudioTrack != -2) {
++                [self->_player setCurrentAudioTrackIndex:self->_desiredAudioTrack];
++            }
++        });
++    }
++}
++
+ - (void)startRecording:(NSString*)path
+ {
+     [_player startRecordingAtPath:path];
+@@ -398,10 +568,21 @@ static NSString *const playbackRate = @"rate";
  {
      @try {
          if (_player) {
@@ -203,7 +319,7 @@ index 54e29ee..025232c 100644
                  @"error": [NSNull null],
                  @"target": self.reactTag
              });
-@@ -526,9 +635,22 @@ static NSString *const playbackRate = @"rate";
+@@ -526,9 +707,22 @@ static NSString *const playbackRate = @"rate";
      if (_player.media)
          [_player stop];
  
@@ -225,4 +341,25 @@ index 54e29ee..025232c 100644
 +    _lastInitOptions = nil;
      _eventDispatcher = nil;
  }
+ 
+diff --git a/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayerManager.m b/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayerManager.m
+index 971e823..fc5a3a4 100644
+--- a/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayerManager.m
++++ b/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayerManager.m
+@@ -37,6 +37,7 @@ RCT_EXPORT_VIEW_PROPERTY(source, NSDictionary);
+ RCT_EXPORT_VIEW_PROPERTY(subtitleUri, NSString);
+ RCT_EXPORT_VIEW_PROPERTY(paused, BOOL);
+ RCT_EXPORT_VIEW_PROPERTY(seek, float);
++RCT_EXPORT_VIEW_PROPERTY(seekTime, int);
+ RCT_EXPORT_VIEW_PROPERTY(rate, float);
+ RCT_EXPORT_VIEW_PROPERTY(resume, BOOL);
+ RCT_EXPORT_VIEW_PROPERTY(videoAspectRatio, NSString);
+@@ -48,6 +49,8 @@ RCT_CUSTOM_VIEW_PROPERTY(muted, BOOL, RCTVLCPlayer)
+ };
+ RCT_EXPORT_VIEW_PROPERTY(audioTrack, int);
+ RCT_EXPORT_VIEW_PROPERTY(textTrack, int);
++RCT_EXPORT_VIEW_PROPERTY(desiredTextTrack, int);
++RCT_EXPORT_VIEW_PROPERTY(desiredAudioTrack, int);
+ RCT_EXPORT_VIEW_PROPERTY(autoplay, BOOL);
+ RCT_EXPORT_VIEW_PROPERTY(acceptInvalidCertificates, BOOL);
  
