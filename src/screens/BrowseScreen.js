@@ -155,6 +155,17 @@ export default function BrowseScreen({ route, navigation }) {
     return () => sub.remove();
   }, [catchupFor]);
 
+  // Content list refs — scrolled back to the top whenever the category
+  // changes (see the effect below). Both lists keep a STATIC key
+  // ("live-list"/"grid-list") so switching categories only swaps `data`
+  // rather than remounting the list — good for performance (avoids
+  // recreating hundreds of rows on every category tap), but it also means
+  // FlatList's own scroll position silently carries over from the PREVIOUS
+  // category: scroll to the bottom of a long channel list, tap a different
+  // category, and it opened already scrolled down (sometimes past the end
+  // of the new, possibly shorter list) instead of starting at the top.
+  const liveListRef = useRef(null);
+  const gridListRef = useRef(null);
   const loadSeq = useRef(0);
   const searchT = useRef(null);
   const searchSeq = useRef(0); // bumped on every new query/tab switch so a stale in-flight search can't overwrite fresher results
@@ -287,6 +298,11 @@ export default function BrowseScreen({ route, navigation }) {
     setSearch('');
     setSearchItems(null);
     setActiveCat(catId);
+    // New category must always open at the top — see the ref comment above.
+    // animated:false since this should read as "already there", not a
+    // visible scroll animation every time you switch categories.
+    liveListRef.current?.scrollToOffset({ offset: 0, animated: false });
+    gridListRef.current?.scrollToOffset({ offset: 0, animated: false });
     if (catId === FAVS || catId === RECENT) { setCatItems([]); return; }
     const seq = ++loadSeq.current;
     setItemsLoading(true);
@@ -508,6 +524,7 @@ export default function BrowseScreen({ route, navigation }) {
             </View>
           ) : tab === 'live' ? (
             <FlatList
+              ref={liveListRef}
               key="live-list"
               data={items}
               keyExtractor={(it) => it.streamId}
@@ -548,6 +565,7 @@ export default function BrowseScreen({ route, navigation }) {
             />
           ) : (
             <FlatList
+              ref={gridListRef}
               key="grid-list"
               data={items}
               keyExtractor={(it) => it.streamId}

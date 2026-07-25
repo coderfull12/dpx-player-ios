@@ -270,13 +270,17 @@ export default function LivePlayerScreen({ navigation }) {
               <Ionicons name="logo-closed-captioning" size={19} color="#fff" />
             </TVFocusable>
             {/* Subtitle STYLE — Android applies it live via expo-video's
-                subtitleStyle prop; iOS/VLC applies it through libVLC
-                freetype init options (see LiveVideoView), which reloads the
-                stream to take effect — fine here since a live reload is the
-                same brief re-buffer a channel switch already causes. */}
-            <TVFocusable style={styles.iconBtn} onPress={() => setSubStylePanel(true)} hitSlop={8}>
-              <Ionicons name="color-palette-outline" size={18} color="#fff" />
-            </TVFocusable>
+                subtitleStyle prop, works fine, stays enabled. iOS/VLC
+                applies it through libVLC freetype init options, forcing a
+                full reload — same mechanism proven on the VOD player to
+                lose/scramble the current subtitle track selection, several
+                rounds of fixes couldn't reliably solve it. Hidden on iOS
+                until there's a real fix. */}
+            {!IS_VLC ? (
+              <TVFocusable style={styles.iconBtn} onPress={() => setSubStylePanel(true)} hitSlop={8}>
+                <Ionicons name="color-palette-outline" size={18} color="#fff" />
+              </TVFocusable>
+            ) : null}
             <TVFocusable style={styles.fitBtn} onPress={cycleFit} hitSlop={8}>
               <Ionicons name="scan-outline" size={15} color="#fff" style={{ marginRight: 5 }} />
               <Text style={styles.fitTxt}>{fitLabel(fit, t)}</Text>

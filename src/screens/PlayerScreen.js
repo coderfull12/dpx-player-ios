@@ -336,10 +336,19 @@ export default function PlayerScreen({ route, navigation }) {
     // this is harmless once every installed build has it).
     const freshAudio0 = aud[curAudioTrackIndexRef.current] || aud[0] || null;
     const freshSub0 = curSubtitleTrackIndexRef.current >= 0 ? (sub[curSubtitleTrackIndexRef.current] || null) : null;
+    // EXPERIMENT: repeated native retries of the reported `id` still landed
+    // on the wrong language, which points at the id itself being the wrong
+    // value to send — not a timing/race problem at all (more retries of a
+    // wrong value is still wrong). Trying the track's LIST POSITION instead
+    // (curSubtitleTrackIndexRef.current, e.g. 1 for the 2nd subtitle track)
+    // in case this build's libVLC/VLCKit combination expects a position
+    // rather than the raw id it reports back via videoSubTitlesIndexes.
+    console.log('[DPX subtitle] EXPERIMENT sending textTrack as POSITION:',
+      curSubtitleTrackIndexRef.current, '(id would have been', freshSub0 ? freshSub0.id : -1, ')');
     vlcRef.current?.setNativeProps({
-      textTrack: freshSub0 ? freshSub0.id : -1,
-      desiredTextTrack: freshSub0 ? freshSub0.id : -1,
-      ...(freshAudio0 ? { audioTrack: freshAudio0.id, desiredAudioTrack: freshAudio0.id } : {}),
+      textTrack: curSubtitleTrackIndexRef.current,
+      desiredTextTrack: curSubtitleTrackIndexRef.current,
+      ...(freshAudio0 ? { audioTrack: curAudioTrackIndexRef.current, desiredAudioTrack: curAudioTrackIndexRef.current } : {}),
     });
     // Both seeks below send seekTime (absolute ms — see seekPlayerTo's
     // comment) AND the older fraction-based `seek`, together. seekTime is a
@@ -876,14 +885,21 @@ export default function PlayerScreen({ route, navigation }) {
                 <Text style={styles.ctrlIcon}>{t('subtitles')}</Text>
               </TVFocusable>
               {/* Subtitle STYLE — Android applies it live via expo-video's
-                  subtitleStyle prop; iOS/VLC applies it through libVLC
-                  freetype init options (see the `source` prop above), which
-                  briefly reloads the stream and re-seeks back to the same
-                  position (see applySubStyle/onVlcLoad). */}
-              <TVFocusable style={styles.ctrlBtn} onPress={() => setSubStylePanel(true)} hitSlop={10}>
-                <Ionicons name="color-palette-outline" size={IS_TV ? 17 : 15} color="#fff" style={{ marginRight: 6 }} />
-                <Text style={styles.ctrlIcon}>{t('subtitleStyle')}</Text>
-              </TVFocusable>
+                  subtitleStyle prop, works fine, stays enabled. iOS/VLC
+                  applies it through libVLC freetype init options, which
+                  forces a full player reload — and that reload has proven
+                  unable to reliably restore the user's chosen subtitle
+                  track afterward (it lands on a different language),
+                  something several rounds of JS- and native-level fixes
+                  couldn't pin down. Hidden on iOS until there's a real fix
+                  — not worth risking a movie's subtitle selection for a
+                  cosmetic size/background tweak in the meantime. */}
+              {!IS_VLC ? (
+                <TVFocusable style={styles.ctrlBtn} onPress={() => setSubStylePanel(true)} hitSlop={10}>
+                  <Ionicons name="color-palette-outline" size={IS_TV ? 17 : 15} color="#fff" style={{ marginRight: 6 }} />
+                  <Text style={styles.ctrlIcon}>{t('subtitleStyle')}</Text>
+                </TVFocusable>
+              ) : null}
             </View>
           </View>
         </>
