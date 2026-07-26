@@ -26,7 +26,7 @@
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "versionCode": 10
+      "versionCode": 11
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -38,9 +38,6 @@
         {
           "ios": {
             "includeVLCKit": false
-          },
-          "android": {
-            "legacyJetifier": false
           }
         }
       ],
@@ -54,8 +51,7 @@
         "expo-build-properties",
         {
           "android": {
-            "usesCleartextTraffic": true,
-            "minSdkVersion": 26
+            "usesCleartextTraffic": true
           }
         }
       ],
