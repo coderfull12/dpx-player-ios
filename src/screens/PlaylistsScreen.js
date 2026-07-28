@@ -169,7 +169,21 @@ export default function PlaylistsScreen({ route, navigation }) {
     } catch (e) { setErrorPop({ message: e.error || t('cantLoadPlaylists'), retry: load }); }
   }, [mac, handleOpen, checkStatuses, t]);
 
-  useEffect(() => { load(); }, [load]);
+  // Load once per device — NOT whenever `load` changes identity.
+  //
+  // `load` depends on `handleOpen`, which depends on `openPlaylist` and
+  // `forgetLive`. Those are plain functions inside their providers, whose
+  // context value is a fresh object every render, so they get a new identity
+  // on each provider render. Depending on `load` here therefore looped:
+  // load() → handleOpen() → openPlaylist() → Browse state changes → provider
+  // re-renders → new openPlaylist → new handleOpen → new load → this effect
+  // fires again → another getPlaylists + a getPlaylistUrl per playlist. That
+  // ran flat out and tripped the device rate limit ("Too many requests").
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const handleOpenRef = useRef(handleOpen);
+  handleOpenRef.current = handleOpen;
+  useEffect(() => { loadRef.current(); }, [mac]);
 
   // Poll every 8s for a newly-added playlist (portal → app, no manual refresh needed).
   useEffect(() => {
@@ -183,12 +197,15 @@ export default function PlaylistsScreen({ route, navigation }) {
           signatureRef.current = sig;
           setLists(newLists);
           checkStatuses(newLists);
-          if (newLists.length >= 1) { handleOpen(newLists[0]); return; }
+          if (newLists.length >= 1) { handleOpenRef.current(newLists[0]); return; }
         }
       } catch (e) { /* silent — keep the last good list */ }
     }, POLL_MS);
     return () => clearInterval(id);
-  }, [mac, handleOpen]);
+    // Same reason as the load effect above: depending on `handleOpen` tore the
+    // interval down and rebuilt it on every provider render, so the 8s timer
+    // kept resetting instead of firing. Read it through a ref instead.
+  }, [mac]);
 
   // Same BootSplash the app shows from launch (App.js) through the device
   // check — this used to be its own differently-styled screen (first a plain
