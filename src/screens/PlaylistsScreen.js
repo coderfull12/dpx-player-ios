@@ -20,7 +20,10 @@ import { USER_AGENT } from '../config';
 
 // Silently re-check for new playlists while on this screen — same 8s poll as
 // the Windows/Tizen apps. As soon as one appears, jump straight into it.
-const POLL_MS = 8000;
+// Only ticks while this screen is actually on top (see the focus-gated effect
+// below). A customer who has just been given a playlist sits here waiting for
+// it to appear, so checking often is worth it here — and nowhere else.
+const POLL_MS = 10000;
 
 /**
  * Ask the playlist's OWN Xtream server whether the account is still valid.
@@ -185,27 +188,35 @@ export default function PlaylistsScreen({ route, navigation }) {
   handleOpenRef.current = handleOpen;
   useEffect(() => { loadRef.current(); }, [mac]);
 
-  // Poll every 8s for a newly-added playlist (portal → app, no manual refresh needed).
-  useEffect(() => {
-    const id = setInterval(async () => {
-      if (openingRef.current) return;
-      try {
-        const res = await api.getPlaylists(mac);
-        const newLists = res.playlists || [];
-        const sig = JSON.stringify(newLists);
-        if (sig !== signatureRef.current) {
-          signatureRef.current = sig;
-          setLists(newLists);
-          checkStatuses(newLists);
-          if (newLists.length >= 1) { handleOpenRef.current(newLists[0]); return; }
-        }
-      } catch (e) { /* silent — keep the last good list */ }
-    }, POLL_MS);
-    return () => clearInterval(id);
-    // Same reason as the load effect above: depending on `handleOpen` tore the
-    // interval down and rebuilt it on every provider render, so the 8s timer
-    // kept resetting instead of firing. Read it through a ref instead.
-  }, [mac]);
+  // Watch for a playlist added from the portal, so it appears without the
+  // customer refreshing anything.
+  //
+  // useFocusEffect, NOT useEffect: this screen stays mounted in the navigator
+  // once you move on to the Hub, so a plain effect kept polling for the whole
+  // session — every 8s, forever, per device. Now it runs only while the screen
+  // is actually on top and stops the instant you leave it.
+  //
+  // (handleOpen is read through a ref for the same reason as the load effect
+  // above — its identity used to change on every provider render.)
+  useFocusEffect(
+    useCallback(() => {
+      const id = setInterval(async () => {
+        if (openingRef.current) return;
+        try {
+          const res = await api.getPlaylists(mac);
+          const newLists = res.playlists || [];
+          const sig = JSON.stringify(newLists);
+          if (sig !== signatureRef.current) {
+            signatureRef.current = sig;
+            setLists(newLists);
+            checkStatuses(newLists);
+            if (newLists.length >= 1) { handleOpenRef.current(newLists[0]); return; }
+          }
+        } catch (e) { /* silent — keep the last good list */ }
+      }, POLL_MS);
+      return () => clearInterval(id);
+    }, [mac, checkStatuses])
+  );
 
   // Same BootSplash the app shows from launch (App.js) through the device
   // check — this used to be its own differently-styled screen (first a plain

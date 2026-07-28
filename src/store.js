@@ -4,6 +4,7 @@
  * store.js; same shapes, same key naming, just async (AsyncStorage vs
  * localStorage).
  */
+import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as api from './api';
 
@@ -18,8 +19,19 @@ function safeParse(v) { try { return JSON.parse(v); } catch (e) { return null; }
 // server has REPLACES local (that's the reinstall/factory-reset restore, and
 // it also stops one playlist's favorites bleeding into another's); afterwards
 // every mutation schedules a debounced push of the full local snapshot.
+//
+// Pushing on every change was the expensive part: a playing movie checkpoints
+// its resume position every ~10s, so a 2-hour film alone cost ~720 uploads.
+// The phone is the source of truth between syncs, so instead we mark the data
+// dirty locally (free) and upload the whole snapshot on a slow timer — plus
+// immediately when the app is backgrounded or the playlist closes, so nothing
+// is lost if the customer leaves before the timer fires.
+const SYNC_EVERY_MS = 10 * 60 * 1000;   // 10 minutes
+
 let syncCtx = null;   // { playlistId, mac } while a playlist is open
-let pushTimer = null;
+let syncTimer = null;
+let appStateSub = null;
+let dirty = false;    // local data differs from what the server last received
 
 async function dataKeys() {
   try {
@@ -40,14 +52,29 @@ async function snapshot() {
   return { favs: await favs(), recent: await recent(), resume, lastep };
 }
 
-function schedulePush() {
-  if (!syncCtx) return;
-  clearTimeout(pushTimer);
-  pushTimer = setTimeout(async () => {
-    const ctx = syncCtx;
-    if (!ctx) return;
-    try { await api.saveUserData(ctx.playlistId, ctx.mac, await snapshot()); } catch (e) { /* offline — next mutation retries */ }
-  }, 3000);
+/**
+ * A local change happened. Costs nothing — it only raises a flag; the phone
+ * already has the data. The server hears about it on the next sync.
+ */
+function markDirty() { dirty = true; }
+
+/** Send the whole local snapshot up, but only if something actually changed. */
+async function pushNow() {
+  if (!syncCtx || !dirty) return;
+  const ctx = syncCtx;
+  // Cleared BEFORE the await so a change made mid-flight re-flags itself and
+  // gets picked up next tick, rather than being swallowed by this one.
+  dirty = false;
+  try {
+    await api.saveUserData(ctx.playlistId, ctx.mac, await snapshot());
+  } catch (e) {
+    dirty = true;   // offline or rejected — keep it pending for the next tick
+  }
+}
+
+function stopTimers() {
+  if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+  if (appStateSub) { try { appStateSub.remove(); } catch (e) {} appStateSub = null; }
 }
 
 async function restoreFromServer(d) {
@@ -68,16 +95,31 @@ async function restoreFromServer(d) {
  * pushed up instead so nothing already on the device is lost.
  */
 export async function startSync(playlistId, mac) {
+  stopTimers();
   syncCtx = { playlistId, mac };
+  dirty = false;
+
   try {
     const res = await api.getUserData(playlistId, mac);
     const d = res?.data;
     if (d && typeof d === 'object') await restoreFromServer(d);
-    else schedulePush();
-  } catch (e) { /* offline — keep local, push on next mutation */ }
+    else markDirty();   // server has nothing yet — upload what's on the device
+  } catch (e) { /* offline — keep local, it'll go up on a later sync */ }
+
+  syncTimer = setInterval(pushNow, SYNC_EVERY_MS);
+
+  // Leaving the app (home button, call, app switcher) is the moment we're most
+  // likely to lose unsaved changes, so flush there rather than waiting.
+  appStateSub = AppState.addEventListener('change', (next) => {
+    if (next !== 'active') pushNow();
+  });
 }
 
-export function stopSync() { syncCtx = null; clearTimeout(pushTimer); }
+export function stopSync() {
+  pushNow();        // deliberately not awaited — closing shouldn't block on it
+  stopTimers();
+  syncCtx = null;
+}
 function idOf(it) { return it.type + ':' + (it.streamId || it.seriesId || it.url || it.name); }
 function slim(it) {
   // tvArchive/tvArchiveDuration were dropped here, which meant a channel that
@@ -101,7 +143,7 @@ export async function toggleFav(it) {
   const i = list.findIndex((f) => idOf(f) === id);
   if (i >= 0) list.splice(i, 1); else list.unshift(slim(it));
   await write('dpx_favs', list.slice(0, 60));
-  schedulePush();
+  markDirty();
   return list.some((f) => idOf(f) === id);
 }
 
@@ -112,9 +154,9 @@ export async function addRecent(it) {
   let list = (await recent()).filter((f) => idOf(f) !== id);
   list.unshift(slim(it));
   await write('dpx_recent', list.slice(0, 30));
-  schedulePush();
+  markDirty();
 }
-export async function clearRecent() { try { await AsyncStorage.removeItem('dpx_recent'); } catch (e) {} schedulePush(); }
+export async function clearRecent() { try { await AsyncStorage.removeItem('dpx_recent'); } catch (e) {} markDirty(); }
 
 // ── Resume (movies only) ──
 function rKey(it) { return 'dpx_resume_' + (it.streamId || it.url || it.name); }
@@ -123,12 +165,12 @@ export async function setResume(it, pos, dur) {
     if (pos > 30 && dur && pos < dur - 30) await AsyncStorage.setItem(rKey(it), JSON.stringify({ pos, dur, t: Date.now() }));
     else await AsyncStorage.removeItem(rKey(it));
   } catch (e) {}
-  schedulePush();
+  markDirty();
 }
 export async function getResume(it) {
   try { const v = await AsyncStorage.getItem(rKey(it)); return v ? JSON.parse(v) : null; } catch (e) { return null; }
 }
-export async function clearResume(it) { try { await AsyncStorage.removeItem(rKey(it)); } catch (e) {} schedulePush(); }
+export async function clearResume(it) { try { await AsyncStorage.removeItem(rKey(it)); } catch (e) {} markDirty(); }
 
 // ── Last-watched episode per series ──
 // "Watch Season" always opened episode 1 — there was no record anywhere of
@@ -139,7 +181,7 @@ export async function clearResume(it) { try { await AsyncStorage.removeItem(rKey
 function lastEpKey(seriesId) { return 'dpx_lastep_' + seriesId; }
 export async function setLastEpisode(seriesId, ep) {
   try { await AsyncStorage.setItem(lastEpKey(seriesId), JSON.stringify({ id: ep.id, season: ep.season, episode_num: ep.episode_num })); } catch (e) {}
-  schedulePush();
+  markDirty();
 }
 export async function getLastEpisode(seriesId) {
   try { const v = await AsyncStorage.getItem(lastEpKey(seriesId)); return v ? JSON.parse(v) : null; } catch (e) { return null; }
