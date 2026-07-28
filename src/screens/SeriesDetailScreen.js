@@ -107,7 +107,7 @@ export default function SeriesDetailScreen({ route, navigation }) {
   // Xtream's own unique episode id, so this doesn't collide across episodes
   // the way falling back to a (possibly repeated) title would.
   function episodeItem(ep) {
-    return { streamId: String(ep.id), name: `${item.name} — ${ep.title || t('episode') + ' ' + ep.episode_num}`, url: Xtream.buildEpisodeUrl(ep) };
+    return { streamId: String(ep.id), name: Xtream.episodeDisplayName(item.name, ep.title || t('episode') + ' ' + ep.episode_num), url: Xtream.buildEpisodeUrl(ep) };
   }
 
   // `sKey` = the season this episode belongs to. It must travel WITH the call:

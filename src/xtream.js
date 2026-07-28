@@ -145,6 +145,22 @@ export function buildEpisodeUrl(ep) {
   return `${_base}/series/${_user}/${_pass}/${ep.id}${ext}`;
 }
 
+// Some panels return the episode's OWN title already prefixed with the full
+// series name (e.g. ep.title = "EN - Show Name - S01E01 - The Hunter
+// Comes..." for a series literally named "EN - Show Name") — on those,
+// blindly prepending seriesName again (the normal "SeriesName — EpTitle"
+// format) doubled it in the player's title bar. Detect that case and just
+// use the episode's own title as-is; everywhere else still gets the usual
+// "SeriesName — EpTitle" the display was designed around.
+export function episodeDisplayName(seriesName, epTitle) {
+  const name = (seriesName || '').trim();
+  const title = (epTitle || '').trim();
+  if (!title) return name;
+  if (!name) return title;
+  if (title.toLowerCase().startsWith(name.toLowerCase())) return title;
+  return `${name} — ${title}`;
+}
+
 export function normalize(raw, type) {
   const cat = String(raw.category_id || '');
   const adult = isAdultFlag(raw);

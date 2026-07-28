@@ -267,7 +267,7 @@ export default function LivePlayerScreen({ navigation }) {
               <Ionicons name="musical-notes-outline" size={17} color="#fff" />
             </TVFocusable>
             <TVFocusable style={styles.iconBtn} onPress={() => setTrackPanel('subs')} hitSlop={8}>
-              <Ionicons name="logo-closed-captioning" size={19} color="#fff" />
+              <Ionicons name="language-outline" size={19} color="#fff" />
             </TVFocusable>
             {/* Subtitle STYLE — Android applies it live via expo-video's
                 subtitleStyle prop, works fine, stays enabled. iOS/VLC
@@ -366,7 +366,7 @@ export default function LivePlayerScreen({ navigation }) {
               defeated that and just relisted the other button's content. */}
           <View style={styles.trackTabs}>
             <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-              {trackPanel !== 'audio' ? <Ionicons name="logo-closed-captioning" size={16} color={COLORS.gold} /> : null}
+              {trackPanel !== 'audio' ? <Ionicons name="language-outline" size={16} color={COLORS.gold} /> : null}
               <Text style={[styles.trackTabText, styles.trackTabTextActive, { fontSize: styles.trackPanelTitle.fontSize, paddingVertical: styles.trackPanelTitle.paddingVertical }]}>
                 {trackPanel === 'audio' ? t('audio') : t('subtitles')}
               </Text>

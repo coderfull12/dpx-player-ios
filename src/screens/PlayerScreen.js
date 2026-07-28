@@ -594,7 +594,7 @@ export default function PlayerScreen({ route, navigation }) {
     if (!nextEp) return;
     const epItem = {
       streamId: String(nextEp.id),
-      name: `${seriesName} — ${nextEp.title || t('episode') + ' ' + nextEp.episode_num}`,
+      name: Xtream.episodeDisplayName(seriesName, nextEp.title || t('episode') + ' ' + nextEp.episode_num),
       url: Xtream.buildEpisodeUrl(nextEp),
     };
     Store.setLastEpisode(seriesId, { ...nextEp, season: seriesSeason });
@@ -791,7 +791,17 @@ export default function PlayerScreen({ route, navigation }) {
           <ActivityIndicator color={COLORS.gold} size="large" />
         </View>
       ) : null}
-      {error ? <View style={[styles.center, { width: winW, height: winH }]}><Text style={styles.error}>{error}</Text></View> : null}
+      {/* On error, the normal top bar/controls never show (gated on !error
+          below) — this used to leave the user stuck staring at a red error
+          line with no way to leave the player except backing out via a
+          hardware/gesture back. A dedicated close button here means an
+          error is always dismissable on its own, no other tap required. */}
+      {error ? (
+        <View style={[styles.center, { width: winW, height: winH }]}>
+          <CloseX onPress={() => navigation.goBack()} style={[styles.closeBtn, styles.errorCloseBtn]} size={IS_TV ? 18 : 16} hasTVPreferredFocus />
+          <Text style={styles.error}>{error}</Text>
+        </View>
+      ) : null}
 
       {/* Modern speed-tier seek pill — center screen, Netflix/YouTube-TV
           style. Independent of showControls so it still appears if seeking
@@ -881,7 +891,7 @@ export default function PlayerScreen({ route, navigation }) {
                 <Text style={styles.ctrlIcon}>{t('audio')}</Text>
               </TVFocusable>
               <TVFocusable style={styles.ctrlBtn} onPress={() => setTrackPanel('subs')} hitSlop={10}>
-                <Ionicons name="logo-closed-captioning" size={IS_TV ? 18 : 16} color="#fff" style={{ marginRight: 6 }} />
+                <Ionicons name="language-outline" size={IS_TV ? 18 : 16} color="#fff" style={{ marginRight: 6 }} />
                 <Text style={styles.ctrlIcon}>{t('subtitles')}</Text>
               </TVFocusable>
               {/* Subtitle STYLE — Android applies it live via expo-video's
@@ -967,7 +977,7 @@ export default function PlayerScreen({ route, navigation }) {
               for the same fix and the reasoning. */}
           <View style={styles.trackTabs}>
             <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-              {trackPanel !== 'audio' ? <Ionicons name="logo-closed-captioning" size={16} color={COLORS.gold} /> : null}
+              {trackPanel !== 'audio' ? <Ionicons name="language-outline" size={16} color={COLORS.gold} /> : null}
               <Text style={[styles.trackTabText, styles.trackTabTextActive, { fontSize: styles.trackPanelTitle.fontSize, paddingVertical: styles.trackPanelTitle.paddingVertical }]}>
                 {trackPanel === 'audio' ? t('audio') : t('subtitles')}
               </Text>
@@ -1074,6 +1084,11 @@ const styles = StyleSheet.create({
   closeBtn: {
     width: IS_TV ? 40 : 34, height: IS_TV ? 40 : 34, borderRadius: IS_TV ? 20 : 17,
     backgroundColor: 'rgba(255,255,255,0.15)', alignItems: 'center', justifyContent: 'center',
+  },
+  // Positions the same close button top-right on the error overlay, which
+  // has no top bar of its own to sit inside of.
+  errorCloseBtn: {
+    position: 'absolute', top: IS_TV ? 24 : 16, right: IS_TV ? 44 : 18,
   },
   closeText: { color: '#fff', fontSize: IS_TV ? 18 : 16 },
 
