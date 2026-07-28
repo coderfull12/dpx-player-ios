@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { Platform } from 'react-native';
 import * as api from '../api';
 import { getDeviceMac } from '../device';
@@ -62,8 +62,16 @@ export function DeviceProvider({ children }) {
   // fully filled-in login (they only pass the captcha and press the button).
   const portalLoginUrl = `${PORTAL_URL}/portal/login?mac=${encodeURIComponent(mac || '')}${deviceKey ? `&key=${encodeURIComponent(deviceKey)}` : ''}`;
 
+  // `bootstrap`/`refresh` are already useCallback-stable; the value object was
+  // not, so every provider render handed consumers a new object and re-rendered
+  // all of them. Memoised on the state it actually contains.
+  const value = useMemo(
+    () => ({ mac, status, statusData, deviceKey, loading, error, bootstrap, refresh, portal: PORTAL_URL, portalLoginUrl }),
+    [mac, status, statusData, deviceKey, loading, error, bootstrap, refresh, portalLoginUrl]
+  );
+
   return (
-    <DeviceContext.Provider value={{ mac, status, statusData, deviceKey, loading, error, bootstrap, refresh, portal: PORTAL_URL, portalLoginUrl }}>
+    <DeviceContext.Provider value={value}>
       {children}
     </DeviceContext.Provider>
   );

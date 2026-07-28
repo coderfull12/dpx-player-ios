@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Xtream from '../xtream';
 
@@ -266,8 +266,40 @@ export function BrowseProvider({ children }) {
     if (nextCats) startBackgroundPrefetch(nextCats);
   }
 
+  // Hand consumers callbacks whose identity NEVER changes.
+  //
+  // The implementations above are plain functions, rebuilt every render, so
+  // they always close over current state — that part is deliberate. What was
+  // wrong is that consumers received those fresh identities directly, so any
+  // screen putting one in a useEffect/useCallback dependency array re-ran on
+  // every provider render. PlaylistsScreen did exactly that and looped:
+  // effect → openPlaylist() → state change → re-render → new identity →
+  // effect again, firing an API call each pass until the device hit its rate
+  // limit.
+  //
+  // Calling through a ref keeps behaviour identical (always the latest
+  // closure) while the wrapper identity stays fixed for the provider's life —
+  // no dependency-array bookkeeping, and no stale-closure risk.
+  const implRef = useRef({});
+  implRef.current = { openPlaylist, loadCategory, searchSection, categoryCount, refreshPlaylist };
+
+  const actions = useMemo(() => ({
+    openPlaylist:    (...a) => implRef.current.openPlaylist(...a),
+    loadCategory:    (...a) => implRef.current.loadCategory(...a),
+    searchSection:   (...a) => implRef.current.searchSection(...a),
+    categoryCount:   (...a) => implRef.current.categoryCount(...a),
+    refreshPlaylist: (...a) => implRef.current.refreshPlaylist(...a),
+  }), []);
+
+  // Still a new object when real state changes — consumers SHOULD re-render
+  // then. It just no longer changes on every unrelated provider render.
+  const value = useMemo(
+    () => ({ plName, xtCats, ...actions }),
+    [plName, xtCats, actions]
+  );
+
   return (
-    <BrowseContext.Provider value={{ plName, xtCats, openPlaylist, loadCategory, searchSection, categoryCount, refreshPlaylist }}>
+    <BrowseContext.Provider value={value}>
       {children}
     </BrowseContext.Provider>
   );

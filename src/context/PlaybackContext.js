@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useVideoPlayer } from 'expo-video';
 import * as Store from '../store';
 import * as Xtream from '../xtream';
@@ -192,8 +192,29 @@ export function PlaybackProvider({ children }) {
   // Stop cleanly if the whole provider ever unmounts (e.g. sign-out / lock).
   useEffect(() => () => { try { player.pause(); } catch (e) {} }, [player]);
 
+  // Stable callback identities — see the long note in BrowseContext. These are
+  // called from player screens' effects; handing out a fresh identity on every
+  // provider render is what let a screen's effect re-fire in a loop.
+  const implRef = useRef({});
+  implRef.current = { reportLiveError, reportLiveLoaded, playLive, stopLive, forgetLive, playAdjacent, getLastLive };
+
+  const actions = useMemo(() => ({
+    reportLiveError:  (...a) => implRef.current.reportLiveError(...a),
+    reportLiveLoaded: (...a) => implRef.current.reportLiveLoaded(...a),
+    playLive:         (...a) => implRef.current.playLive(...a),
+    stopLive:         (...a) => implRef.current.stopLive(...a),
+    forgetLive:       (...a) => implRef.current.forgetLive(...a),
+    playAdjacent:     (...a) => implRef.current.playAdjacent(...a),
+    getLastLive:      (...a) => implRef.current.getLastLive(...a),
+  }), []);
+
+  const value = useMemo(
+    () => ({ player, liveUri, liveHeaders, livePlaying, liveItem, liveList, playError, ...actions }),
+    [player, liveUri, liveHeaders, livePlaying, liveItem, liveList, playError, actions]
+  );
+
   return (
-    <PlaybackContext.Provider value={{ player, liveUri, liveHeaders, livePlaying, reportLiveError, reportLiveLoaded, liveItem, liveList, playError, playLive, stopLive, forgetLive, playAdjacent, getLastLive }}>
+    <PlaybackContext.Provider value={value}>
       {children}
     </PlaybackContext.Provider>
   );
