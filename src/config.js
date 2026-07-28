@@ -21,7 +21,7 @@ export const PLATFORM = Platform.OS === 'android' ? 'android' : 'ios';
 export const USER_AGENT = `dpx-${PLATFORM}`;
 export const REQUEST_TIMEOUT_MS = 15000;
 // Shown in the Hub + Settings → About. Keep in sync with app.json "version".
-export const APP_VERSION = '1.3';
+export const APP_VERSION = '1.4';
 
 export const COLORS = {
   bg: '#0a1626',
