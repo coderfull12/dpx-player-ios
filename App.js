@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
+import { activateKeepAwakeAsync } from 'expo-keep-awake';
 import TVFocusable from './src/components/TVFocusable';
 import BootSplash from './src/components/BootSplash';
 import { NavigationContainer, DarkTheme } from '@react-navigation/native';
@@ -117,6 +118,13 @@ export default function App() {
   // mount — players read it synchronously at first render (see
   // subtitleStyle.js for why learning it late forced a stream reload).
   useEffect(() => { getSubtitleStyle(); }, []);
+
+  // TV boxes are plugged in and meant to be watched, not held — a phone's
+  // battery-saving screen timeout has no place here. Without this, Android
+  // TV's screensaver kicks in after its configured idle time (tester saw ~5
+  // min) and can kill the app outright. Gated to IS_TV only; a phone should
+  // keep its normal screen-timeout behavior.
+  useEffect(() => { if (IS_TV) activateKeepAwakeAsync(); }, []);
   return (
     <I18nProvider>
       <PinProvider>

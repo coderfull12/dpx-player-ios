@@ -293,6 +293,12 @@ export default function PlayerScreen({ route, navigation }) {
   function onVlcLoad(info) {
     setLoading(false);
     if (info?.duration) setDuration(info.duration / 1000);
+    // Source pixel size, needed by the "cover" fit mode below (see the
+    // render block) — the same role LiveVideoView.js's local videoSize
+    // state plays for the live screen, just sourced from `res` here since
+    // this screen already had it for the quality badge.
+    const vsz = info?.videoSize;
+    if (vsz?.width && vsz?.height) setRes({ w: vsz.width, h: vsz.height });
     // VLC reports tracks as [{id, name}] and always includes an id:-1
     // "Disable" entry in each list — drop it (audio is never "off", and
     // subtitles get their own explicit Off row in the panel that maps to -1).
@@ -716,24 +722,41 @@ export default function PlayerScreen({ route, navigation }) {
   const shownFrac = scrubFrac !== null ? scrubFrac : (duration ? Math.min(1, currentTime / duration) : 0);
   const shownTime = scrubFrac !== null ? scrubFrac * (duration || 0) : currentTime;
 
+  // react-native-vlc-media-player's iOS native module never actually wires
+  // up the `resizeMode` prop it declares (no RCT_EXPORT_VIEW_PROPERTY for
+  // it) — only `videoAspectRatio` is real, so all three fit modes are built
+  // from that. See LiveVideoView.js for the full explanation; same trick
+  // here: Stretch forces videoAspectRatio to the container's own ratio,
+  // Fill/crop fakes a "cover" by scaling the default letterboxed render up
+  // and clipping the overflow, Original just leaves it alone.
+  const vlcAspectRatio = IS_VLC && fit === 'fill' && winW && winH ? `${Math.round(winW)}:${Math.round(winH)}` : undefined;
+  let vlcCoverScale = 1;
+  if (IS_VLC && fit === 'cover' && res?.w && res?.h && winW && winH) {
+    const containScale = Math.min(winW / res.w, winH / res.h);
+    const coverScaleAbs = Math.max(winW / res.w, winH / res.h);
+    vlcCoverScale = coverScaleAbs / containScale;
+  }
+
   return (
     <View style={styles.wrap}>
       {IS_VLC ? (
-        <VLCPlayer
-          ref={vlcRef}
-          style={StyleSheet.absoluteFill}
-          source={vlcSource}
-          paused={!playing}
-          resizeMode={fit === 'contain' ? 'contain' : fit === 'cover' ? 'cover' : 'fill'}
-          autoplay
-          onLoad={onVlcLoad}
-          onProgress={onVlcProgress}
-          onEnded={onVlcEnded}
-          onError={onVlcError}
-          onPlaying={onVlcPlaying}
-          onPaused={onVlcPaused}
-          onSnapshot={onVlcSnapshot}
-        />
+        <View style={[StyleSheet.absoluteFill, { overflow: 'hidden' }]}>
+          <VLCPlayer
+            ref={vlcRef}
+            style={[StyleSheet.absoluteFill, { transform: [{ scale: vlcCoverScale }] }]}
+            source={vlcSource}
+            paused={!playing}
+            videoAspectRatio={vlcAspectRatio}
+            autoplay
+            onLoad={onVlcLoad}
+            onProgress={onVlcProgress}
+            onEnded={onVlcEnded}
+            onError={onVlcError}
+            onPlaying={onVlcPlaying}
+            onPaused={onVlcPaused}
+            onSnapshot={onVlcSnapshot}
+          />
+        </View>
       ) : (
         <VideoView player={player} style={StyleSheet.absoluteFill} contentFit={fit} nativeControls={false} subtitleStyle={subStyle} />
       )}

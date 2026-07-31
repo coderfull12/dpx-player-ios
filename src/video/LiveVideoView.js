@@ -1,13 +1,30 @@
-import React, { useMemo, useRef } from 'react';
-import { Platform, StyleSheet } from 'react-native';
+import React, { useMemo, useRef, useState } from 'react';
+import { Platform, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { VideoView } from 'expo-video';
 import { VLCPlayer } from 'react-native-vlc-media-player';
 import { vlcSubtitleInitOptions } from '../subtitleStyle';
 
 export const IS_VLC = Platform.OS === 'ios';
 
-// expo-video's `contentFit` values ('contain'/'cover'/'fill') map straight
-// onto VLC's `resizeMode` values of the same names — no translation needed.
+// react-native-vlc-media-player declares a `resizeMode` PropType but its iOS
+// native module (RCTVLCPlayerManager.m) never actually exports it as a view
+// property — there is no RCT_EXPORT_VIEW_PROPERTY for it, only for
+// `videoAspectRatio`. So on iOS, passing resizeMode was always a silent
+// no-op: the Stretch/Fill/Original button changed its own label (plain JS
+// state) but never touched the picture. `videoAspectRatio` is the only
+// resize lever this library actually wires up on iOS, so all three modes
+// below are built from that one string prop:
+//   - Original (contain): leave it unset — VLC letterboxes to the source's
+//     own aspect ratio by default, which IS "contain".
+//   - Stretch (fill): force it to the CONTAINER's own aspect ratio. VLC then
+//     assumes the video has that ratio and fits it exactly, distorting the
+//     picture to fill every pixel if the source ratio differs — that
+//     distortion is literally what "Stretch" means.
+//   - Fill/crop (cover): videoAspectRatio has no crop mode, so this is faked
+//     by leaving VLC in its default contain/letterbox render and then
+//     scaling the whole player view up (via transform) by just enough to
+//     push the letterbox bars off-screen, clipped by an overflow:hidden
+//     wrapper — the standard aspectFit-to-aspectFill trick.
 //
 // `onError` fires once per failed load, same trigger point PlaybackContext's
 // fallback-retry chain already reacts to on Android via the expo-video
@@ -17,6 +34,11 @@ export const IS_VLC = Platform.OS === 'ios';
 // no-ops on the expo-video side (Android drives tracks off the player
 // object directly), and the mini player just omits them entirely.
 export default function LiveVideoView({ player, uri, headers, playing, onError, onLoad, audioTrackId, subtitleTrackId, style, contentFit, subtitleStyle }) {
+  // Source pixel size, refreshed from VLC's onLoad every time a new stream
+  // opens (channel zap = new size). Only used to compute the "cover" scale
+  // below — "Stretch" only needs the CONTAINER's ratio, not the source's.
+  const [videoSize, setVideoSize] = useState(null);
+  const { width: winW, height: winH } = useWindowDimensions();
   // Memoized so this object keeps the SAME reference across renders that
   // don't actually change uri/headers/subtitleStyle — an inline
   // `source={{...}}` literal is a brand new object every render, and
@@ -103,6 +125,8 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
         ...(ids.audioTrackId != null ? { audioTrack: ids.audioTrackId, desiredAudioTrack: ids.audioTrackId } : {}),
       });
     }, 400);
+    const sz = e?.videoSize;
+    if (sz?.width && sz?.height) setVideoSize({ w: sz.width, h: sz.height });
     if (onLoad) onLoad(e);
   }
   React.useEffect(() => () => clearTimeout(enforceTrackTimer.current), []);
@@ -113,19 +137,36 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
     ) : null;
   }
   if (!uri) return null;
+
+  const vlcAspectRatio = contentFit === 'fill' && winW && winH ? `${Math.round(winW)}:${Math.round(winH)}` : undefined;
+  // See the block comment above: fake "cover" by scaling the default
+  // letterboxed render up until the bars are pushed out of view, then
+  // clipping with the wrapper below. containScale is what VLC already does
+  // on its own (fit inside); coverScale is what we actually want (fill,
+  // cropping the overflow) — the ratio between them is how much extra we
+  // need to scale.
+  let coverScale = 1;
+  if (contentFit === 'cover' && videoSize?.w && videoSize?.h && winW && winH) {
+    const containScale = Math.min(winW / videoSize.w, winH / videoSize.h);
+    const coverScaleAbs = Math.max(winW / videoSize.w, winH / videoSize.h);
+    coverScale = coverScaleAbs / containScale;
+  }
+
   return (
-    <VLCPlayer
-      ref={vlcRef}
-      style={[StyleSheet.absoluteFill, style]}
-      source={source}
-      paused={!playing}
-      resizeMode={contentFit === 'contain' ? 'contain' : contentFit === 'cover' ? 'cover' : 'fill'}
-      autoplay
-      playInBackground
-      onError={onError}
-      onLoad={handleLoad}
-      audioTrack={audioTrackId != null ? audioTrackId : undefined}
-      textTrack={subtitleTrackId != null ? subtitleTrackId : -1}
-    />
+    <View style={[StyleSheet.absoluteFill, style, { overflow: 'hidden' }]}>
+      <VLCPlayer
+        ref={vlcRef}
+        style={[StyleSheet.absoluteFill, { transform: [{ scale: coverScale }] }]}
+        source={source}
+        paused={!playing}
+        videoAspectRatio={vlcAspectRatio}
+        autoplay
+        playInBackground
+        onError={onError}
+        onLoad={handleLoad}
+        audioTrack={audioTrackId != null ? audioTrackId : undefined}
+        textTrack={subtitleTrackId != null ? subtitleTrackId : -1}
+      />
+    </View>
   );
 }
