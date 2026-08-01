@@ -103,6 +103,23 @@ export default function PlayerScreen({ route, navigation }) {
   const [subStylePanel, setSubStylePanel] = useState(false); // separate from trackPanel — its own button
   const [res, setRes] = useState(null); // { w, h } — for the quality badge
   const [fit, setFit] = useState('fill'); // default Stretch | 'contain' (Original) | 'cover' (Fill)
+  // See LiveVideoView.js for the full explanation: react-native-vlc-media-
+  // player's iOS module never wires up `resizeMode` at all, so Stretch/Fill/
+  // Original are built from the one resize lever it DOES export —
+  // videoAspectRatio. Computed here (not just at render time near the JSX)
+  // so onVlcLoad's delayed enforcement below can read it from a ref.
+  const vlcAspectRatio = IS_VLC && fit === 'fill' && winW && winH ? `${Math.round(winW)}:${Math.round(winH)}` : undefined;
+  const aspectRef = useRef(vlcAspectRatio);
+  aspectRef.current = vlcAspectRatio;
+  const aspectEnforceTimer = useRef(null);
+  useEffect(() => () => clearTimeout(aspectEnforceTimer.current), []);
+  // Covers pressing the fit button while an already-loaded video is
+  // playing — no new onVlcLoad fires then, so the delayed re-assert in
+  // onVlcLoad never runs. Player has already settled at that point, so no
+  // extra delay is needed here, just a direct re-apply.
+  useEffect(() => {
+    if (IS_VLC) vlcRef.current?.setNativeProps({ videoAspectRatio: vlcAspectRatio || null });
+  }, [vlcAspectRatio]);
   // { dir: 1 | -1, label: '2x'|'4x'|'6x'|'8x' } while actively seeking, else
   // null — drives the big center speed-pill overlay.
   const [seekIndicator, setSeekIndicator] = useState(null);
@@ -389,6 +406,18 @@ export default function PlayerScreen({ route, navigation }) {
     // rather than sitting paused. No-op if playback is already running.
     if (wantPlayingRef.current) ensurePlaying();
     else vlcRef.current?.resume(false);
+    // Stretch (videoAspectRatio) hits the same race the track selection
+    // above already had to work around: set too early, right as a freshly
+    // (re)created player is still parsing the media, libVLC silently drops
+    // it once it settles on the source's own aspect — which is exactly why
+    // Stretch was rendering identically to Original. There's no native
+    // "desired" retry for this prop the way there is for tracks, so this
+    // re-asserts it once after a short settle delay, same 400ms used
+    // elsewhere in this codebase for the same class of race.
+    clearTimeout(aspectEnforceTimer.current);
+    aspectEnforceTimer.current = setTimeout(() => {
+      vlcRef.current?.setNativeProps({ videoAspectRatio: aspectRef.current || null });
+    }, 400);
   }
   function onVlcProgress(p) {
     const ct = (p?.currentTime || 0) / 1000;
@@ -722,14 +751,11 @@ export default function PlayerScreen({ route, navigation }) {
   const shownFrac = scrubFrac !== null ? scrubFrac : (duration ? Math.min(1, currentTime / duration) : 0);
   const shownTime = scrubFrac !== null ? scrubFrac * (duration || 0) : currentTime;
 
-  // react-native-vlc-media-player's iOS native module never actually wires
-  // up the `resizeMode` prop it declares (no RCT_EXPORT_VIEW_PROPERTY for
-  // it) — only `videoAspectRatio` is real, so all three fit modes are built
-  // from that. See LiveVideoView.js for the full explanation; same trick
-  // here: Stretch forces videoAspectRatio to the container's own ratio,
-  // Fill/crop fakes a "cover" by scaling the default letterboxed render up
-  // and clipping the overflow, Original just leaves it alone.
-  const vlcAspectRatio = IS_VLC && fit === 'fill' && winW && winH ? `${Math.round(winW)}:${Math.round(winH)}` : undefined;
+  // Fill/crop ("cover") fit still has no native equivalent to lean on, so
+  // it's faked the same way as LiveVideoView.js: leave VLC in its default
+  // letterboxed render and scale the whole view up (clipped by the wrapper
+  // below) by just enough to push the bars off-screen. vlcAspectRatio
+  // (Stretch) is computed earlier in this component, near `fit`.
   let vlcCoverScale = 1;
   if (IS_VLC && fit === 'cover' && res?.w && res?.h && winW && winH) {
     const containScale = Math.min(winW / res.w, winH / res.h);

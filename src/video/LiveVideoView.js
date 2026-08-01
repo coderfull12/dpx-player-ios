@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { VideoView } from 'expo-video';
 import { VLCPlayer } from 'react-native-vlc-media-player';
@@ -39,6 +39,7 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   // below — "Stretch" only needs the CONTAINER's ratio, not the source's.
   const [videoSize, setVideoSize] = useState(null);
   const { width: winW, height: winH } = useWindowDimensions();
+  const vlcAspectRatio = contentFit === 'fill' && winW && winH ? `${Math.round(winW)}:${Math.round(winH)}` : undefined;
   // Memoized so this object keeps the SAME reference across renders that
   // don't actually change uri/headers/subtitleStyle — an inline
   // `source={{...}}` literal is a brand new object every render, and
@@ -108,6 +109,12 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   // CURRENT channel's actual selection is by the time it fires.
   const idsRef = useRef({ subtitleTrackId, audioTrackId });
   idsRef.current = { subtitleTrackId, audioTrackId };
+  // Same reasoning as the track ids above, applied to videoAspectRatio: kept
+  // in a ref (not read from the closure) so the delayed enforcement below
+  // always uses whatever fit mode is CURRENT by the time it fires, not
+  // whatever it was when the timer got scheduled.
+  const aspectRef = useRef(vlcAspectRatio);
+  aspectRef.current = vlcAspectRatio;
   function handleLoad(e) {
     clearTimeout(enforceTrackTimer.current);
     enforceTrackTimer.current = setTimeout(() => {
@@ -123,6 +130,14 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
         textTrack: ids.subtitleTrackId != null ? ids.subtitleTrackId : -1,
         desiredTextTrack: ids.subtitleTrackId != null ? ids.subtitleTrackId : -1,
         ...(ids.audioTrackId != null ? { audioTrack: ids.audioTrackId, desiredAudioTrack: ids.audioTrackId } : {}),
+        // "Stretch" (videoAspectRatio) turned out to hit the exact same race
+        // as track selection: passing it as a plain prop right when the
+        // player is created gets silently dropped once libVLC finishes
+        // parsing the freshly (re)loaded media and settles on its own
+        // aspect — Stretch looked identical to Original because of this,
+        // not because the math was wrong. Re-asserting it here, on the same
+        // proven delay as the tracks above, makes it actually stick.
+        videoAspectRatio: aspectRef.current || null,
       });
     }, 400);
     const sz = e?.videoSize;
@@ -131,6 +146,15 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   }
   React.useEffect(() => () => clearTimeout(enforceTrackTimer.current), []);
 
+  // Covers pressing the fit button WHILE a channel is already playing (no
+  // new onLoad fires then, so the delayed re-assert above never runs) — the
+  // player has already settled at that point, so no extra delay is needed,
+  // just a direct native re-apply the same way the declarative prop was
+  // supposed to work in the first place.
+  useEffect(() => {
+    vlcRef.current?.setNativeProps({ videoAspectRatio: vlcAspectRatio || null });
+  }, [vlcAspectRatio]);
+
   if (!IS_VLC) {
     return player ? (
       <VideoView player={player} style={style} contentFit={contentFit} nativeControls={false} subtitleStyle={subtitleStyle} />
@@ -138,7 +162,6 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   }
   if (!uri) return null;
 
-  const vlcAspectRatio = contentFit === 'fill' && winW && winH ? `${Math.round(winW)}:${Math.round(winH)}` : undefined;
   // See the block comment above: fake "cover" by scaling the default
   // letterboxed render up until the bars are pushed out of view, then
   // clipping with the wrapper below. containScale is what VLC already does
