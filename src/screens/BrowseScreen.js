@@ -26,6 +26,13 @@ const TABS = ['live', 'movies', 'series'];
 const CAT_CHIP_HEIGHT = 52;
 const CAT_CHIP_GAP = 5;
 
+// Breathing room left above a row that gets scrolled into view, so it can
+// never land flush against (and get visually clipped by) the list's top
+// edge — the selected category's title and the playing channel's row were
+// both landing half-cut that way. Passed as scrollToIndex's viewOffset,
+// which shifts the final resting position down by this many pixels.
+const LIST_EDGE_GAP = 12;
+
 // Last category browsed on each tab, keyed by tab name. Deliberately at
 // MODULE scope, not a useRef: navigating Hub → Browse pops this screen and
 // pushes a brand-new one, so the component remounts and any ref inside it
@@ -254,7 +261,7 @@ export default function BrowseScreen({ route, navigation }) {
     // could be highlighted correctly but sitting off-screen, well below
     // whatever the sidebar happened to be scrolled to.
     const catIdx = catIndexOf(liveItem.catId);
-    if (catIdx >= 0) catListRef.current?.scrollToIndex({ index: catIdx, animated: false, viewPosition: 0.5 });
+    if (catIdx >= 0) catListRef.current?.scrollToIndex({ index: catIdx, animated: false, viewPosition: 0.5, viewOffset: LIST_EDGE_GAP });
     if (IS_TV && activeChanNode) ViewCommands.requestTVFocus(activeChanNode);
   }, [isFocused, tab, liveItem, activeCat, activeChanNode]);
 
@@ -303,7 +310,7 @@ export default function BrowseScreen({ route, navigation }) {
     // the list simply doesn't move (Favorites/Recently Viewed stay visible
     // above it), while one further down gets pulled into view.
     const openedIdx = catIndexOf(first);
-    if (openedIdx >= 0) catListRef.current?.scrollToIndex({ index: openedIdx, animated: false, viewPosition: 0.5 });
+    if (openedIdx >= 0) catListRef.current?.scrollToIndex({ index: openedIdx, animated: false, viewPosition: 0.5, viewOffset: LIST_EDGE_GAP });
 
     // Live TV: resume the last-played channel, or auto-play the first channel
     // of the first category on the very first open — always in the mini player.
@@ -462,7 +469,7 @@ export default function BrowseScreen({ route, navigation }) {
     if (IS_TV || tab !== 'live' || !liveItem || activeCat !== liveItem.catId || scrolledThisVisitRef.current) return;
     const idx = items.findIndex((it) => Store.idOf(it) === Store.idOf(liveItem));
     if (idx >= 0) {
-      liveListRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.5 });
+      liveListRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.5, viewOffset: LIST_EDGE_GAP });
       scrolledThisVisitRef.current = true;
     }
   }, [isFocused, tab, liveItem, activeCat, items]);
