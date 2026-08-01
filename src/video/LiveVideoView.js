@@ -147,12 +147,21 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   React.useEffect(() => () => clearTimeout(enforceTrackTimer.current), []);
 
   // Covers pressing the fit button WHILE a channel is already playing (no
-  // new onLoad fires then, so the delayed re-assert above never runs) — the
-  // player has already settled at that point, so no extra delay is needed,
-  // just a direct native re-apply the same way the declarative prop was
-  // supposed to work in the first place.
+  // new onLoad fires then, so the delayed re-assert above never runs).
+  // Turns out libVLC can still drop a videoAspectRatio change made while
+  // already playing — not just the "player just created" race the onLoad
+  // path guards against — so a single immediate set isn't reliable enough
+  // on its own (confirmed by repeatedly cycling modes without reloading:
+  // Stretch would silently stop taking effect after a few toggles). Sending
+  // it, then sending it again a beat later, catches whatever internal
+  // state VLC is still settling right after the change.
   useEffect(() => {
-    vlcRef.current?.setNativeProps({ videoAspectRatio: vlcAspectRatio || null });
+    const val = vlcAspectRatio || null;
+    vlcRef.current?.setNativeProps({ videoAspectRatio: val });
+    const retry = setTimeout(() => {
+      vlcRef.current?.setNativeProps({ videoAspectRatio: val });
+    }, 400);
+    return () => clearTimeout(retry);
   }, [vlcAspectRatio]);
 
   if (!IS_VLC) {

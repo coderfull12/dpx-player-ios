@@ -115,10 +115,20 @@ export default function PlayerScreen({ route, navigation }) {
   useEffect(() => () => clearTimeout(aspectEnforceTimer.current), []);
   // Covers pressing the fit button while an already-loaded video is
   // playing — no new onVlcLoad fires then, so the delayed re-assert in
-  // onVlcLoad never runs. Player has already settled at that point, so no
-  // extra delay is needed here, just a direct re-apply.
+  // onVlcLoad never runs. A single immediate set isn't reliable on its own
+  // even here (confirmed by cycling modes repeatedly without a reload:
+  // Stretch would silently stop taking effect after a few toggles) — libVLC
+  // can drop a videoAspectRatio change made while already playing, not just
+  // right after the player is first created. Sending it again a beat later
+  // catches whatever it's still settling right after the change.
   useEffect(() => {
-    if (IS_VLC) vlcRef.current?.setNativeProps({ videoAspectRatio: vlcAspectRatio || null });
+    if (!IS_VLC) return;
+    const val = vlcAspectRatio || null;
+    vlcRef.current?.setNativeProps({ videoAspectRatio: val });
+    const retry = setTimeout(() => {
+      vlcRef.current?.setNativeProps({ videoAspectRatio: val });
+    }, 400);
+    return () => clearTimeout(retry);
   }, [vlcAspectRatio]);
   // { dir: 1 | -1, label: '2x'|'4x'|'6x'|'8x' } while actively seeking, else
   // null — drives the big center speed-pill overlay.
