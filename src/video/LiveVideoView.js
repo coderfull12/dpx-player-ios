@@ -6,25 +6,67 @@ import { vlcSubtitleInitOptions } from '../subtitleStyle';
 
 export const IS_VLC = Platform.OS === 'ios';
 
+/**
+ * Transform that turns VLC's default contain/letterbox render into the
+ * requested fit mode, on iOS only. Shared by the live player (this file)
+ * and the VOD player (PlayerScreen) so both behave identically.
+ *
+ * VLC always renders the video fitted INSIDE the box (contain), scaled by
+ * `containScale`, leaving letterbox/pillarbox bars on whichever axis has
+ * spare room. Reaching the box edge on an axis therefore means scaling by
+ * (box size / rendered size) on that axis:
+ *   - cover:  the LARGER of the two factors on both axes (uniform, so the
+ *             picture keeps its shape and the excess is cropped away by
+ *             the caller's overflow:hidden).
+ *   - fill:   each axis gets its OWN factor, so both edges are reached
+ *             exactly — unequal factors are what stretches the picture.
+ *   - contain: no transform, that's already what VLC is doing.
+ *
+ * Returns [] (no transform) until the source size is known, so nothing is
+ * distorted based on a guess.
+ */
+export function vlcFitTransform(contentFit, videoSize, boxW, boxH) {
+  if (contentFit === 'contain') return [];
+  if (!videoSize?.w || !videoSize?.h || !boxW || !boxH) return [];
+  const containScale = Math.min(boxW / videoSize.w, boxH / videoSize.h);
+  const renderedW = videoSize.w * containScale;
+  const renderedH = videoSize.h * containScale;
+  const fx = boxW / renderedW;
+  const fy = boxH / renderedH;
+  if (contentFit === 'cover') return [{ scale: Math.max(fx, fy) }];
+  return [{ scaleX: fx }, { scaleY: fy }]; // 'fill' — Stretch
+}
+
 // react-native-vlc-media-player declares a `resizeMode` PropType but its iOS
 // native module (RCTVLCPlayerManager.m) never actually exports it as a view
 // property — there is no RCT_EXPORT_VIEW_PROPERTY for it, only for
 // `videoAspectRatio`. So on iOS, passing resizeMode was always a silent
 // no-op: the Stretch/Fill/Original button changed its own label (plain JS
-// state) but never touched the picture. `videoAspectRatio` is the only
-// resize lever this library actually wires up on iOS, so all three modes
-// below are built from that one string prop:
-//   - Original (contain): leave it unset — VLC letterboxes to the source's
-//     own aspect ratio by default, which IS "contain".
-//   - Stretch (fill): force it to the CONTAINER's own aspect ratio. VLC then
-//     assumes the video has that ratio and fits it exactly, distorting the
-//     picture to fill every pixel if the source ratio differs — that
-//     distortion is literally what "Stretch" means.
-//   - Fill/crop (cover): videoAspectRatio has no crop mode, so this is faked
-//     by leaving VLC in its default contain/letterbox render and then
-//     scaling the whole player view up (via transform) by just enough to
-//     push the letterbox bars off-screen, clipped by an overflow:hidden
-//     wrapper — the standard aspectFit-to-aspectFill trick.
+// state) but never touched the picture.
+//
+// videoAspectRatio (the one native resize lever that DOES exist) was tried
+// for Stretch and abandoned. It works on a freshly loaded stream but does
+// not survive being toggled: libVLC re-derives its own aspect whenever it
+// re-settles, so Stretch → Original → Fill → Stretch left the picture
+// wrong, and no amount of re-asserting the prop (immediately, delayed, or
+// both) made it reliable — each attempt just moved which toggle sequence
+// broke it.
+//
+// So NONE of the three modes touch native aspect handling now. VLC is left
+// permanently in its default contain/letterbox render — a known, stable
+// starting point — and all three modes are pure JS transforms on top of
+// it, clipped by the overflow:hidden wrapper. Same mechanism that made
+// Fill reliable from the start, now used for all three:
+//   - Original (contain): no transform. VLC's default already IS contain.
+//   - Fill/crop (cover): uniform scale up until the letterbox bars are
+//     pushed outside the box — the standard aspectFit→aspectFill trick.
+//   - Stretch (fill): scaleX and scaleY computed SEPARATELY, each just
+//     enough to reach the box's edge on that axis. Unequal factors are
+//     what distorts the picture to fill every pixel — which is exactly
+//     what Stretch means.
+// Being pure JS, the result is fully deterministic: the same mode always
+// computes the same transform, no matter what order the modes are cycled
+// in or how long the stream has been playing.
 //
 // `onError` fires once per failed load, same trigger point PlaybackContext's
 // fallback-retry chain already reacts to on Android via the expo-video
@@ -54,7 +96,6 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   };
   const winW = boxSize?.w || win.width;
   const winH = boxSize?.h || win.height;
-  const vlcAspectRatio = contentFit === 'fill' && winW && winH ? `${Math.round(winW)}:${Math.round(winH)}` : undefined;
   // Memoized so this object keeps the SAME reference across renders that
   // don't actually change uri/headers/subtitleStyle — an inline
   // `source={{...}}` literal is a brand new object every render, and
@@ -124,12 +165,6 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   // CURRENT channel's actual selection is by the time it fires.
   const idsRef = useRef({ subtitleTrackId, audioTrackId });
   idsRef.current = { subtitleTrackId, audioTrackId };
-  // Same reasoning as the track ids above, applied to videoAspectRatio: kept
-  // in a ref (not read from the closure) so the delayed enforcement below
-  // always uses whatever fit mode is CURRENT by the time it fires, not
-  // whatever it was when the timer got scheduled.
-  const aspectRef = useRef(vlcAspectRatio);
-  aspectRef.current = vlcAspectRatio;
   function handleLoad(e) {
     clearTimeout(enforceTrackTimer.current);
     enforceTrackTimer.current = setTimeout(() => {
@@ -145,14 +180,6 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
         textTrack: ids.subtitleTrackId != null ? ids.subtitleTrackId : -1,
         desiredTextTrack: ids.subtitleTrackId != null ? ids.subtitleTrackId : -1,
         ...(ids.audioTrackId != null ? { audioTrack: ids.audioTrackId, desiredAudioTrack: ids.audioTrackId } : {}),
-        // "Stretch" (videoAspectRatio) turned out to hit the exact same race
-        // as track selection: passing it as a plain prop right when the
-        // player is created gets silently dropped once libVLC finishes
-        // parsing the freshly (re)loaded media and settles on its own
-        // aspect — Stretch looked identical to Original because of this,
-        // not because the math was wrong. Re-asserting it here, on the same
-        // proven delay as the tracks above, makes it actually stick.
-        videoAspectRatio: aspectRef.current || null,
       });
     }, 400);
     const sz = e?.videoSize;
@@ -161,24 +188,6 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   }
   React.useEffect(() => () => clearTimeout(enforceTrackTimer.current), []);
 
-  // Covers pressing the fit button WHILE a channel is already playing (no
-  // new onLoad fires then, so the delayed re-assert above never runs).
-  // Turns out libVLC can still drop a videoAspectRatio change made while
-  // already playing — not just the "player just created" race the onLoad
-  // path guards against — so a single immediate set isn't reliable enough
-  // on its own (confirmed by repeatedly cycling modes without reloading:
-  // Stretch would silently stop taking effect after a few toggles). Sending
-  // it, then sending it again a beat later, catches whatever internal
-  // state VLC is still settling right after the change.
-  useEffect(() => {
-    const val = vlcAspectRatio || null;
-    vlcRef.current?.setNativeProps({ videoAspectRatio: val });
-    const retry = setTimeout(() => {
-      vlcRef.current?.setNativeProps({ videoAspectRatio: val });
-    }, 400);
-    return () => clearTimeout(retry);
-  }, [vlcAspectRatio]);
-
   if (!IS_VLC) {
     return player ? (
       <VideoView player={player} style={style} contentFit={contentFit} nativeControls={false} subtitleStyle={subtitleStyle} />
@@ -186,27 +195,15 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   }
   if (!uri) return null;
 
-  // See the block comment above: fake "cover" by scaling the default
-  // letterboxed render up until the bars are pushed out of view, then
-  // clipping with the wrapper below. containScale is what VLC already does
-  // on its own (fit inside); coverScale is what we actually want (fill,
-  // cropping the overflow) — the ratio between them is how much extra we
-  // need to scale.
-  let coverScale = 1;
-  if (contentFit === 'cover' && videoSize?.w && videoSize?.h && winW && winH) {
-    const containScale = Math.min(winW / videoSize.w, winH / videoSize.h);
-    const coverScaleAbs = Math.max(winW / videoSize.w, winH / videoSize.h);
-    coverScale = coverScaleAbs / containScale;
-  }
+  const fitTransform = vlcFitTransform(contentFit, videoSize, winW, winH);
 
   return (
     <View style={[StyleSheet.absoluteFill, style, { overflow: 'hidden' }]} onLayout={onBoxLayout}>
       <VLCPlayer
         ref={vlcRef}
-        style={[StyleSheet.absoluteFill, { transform: [{ scale: coverScale }] }]}
+        style={[StyleSheet.absoluteFill, { transform: fitTransform }]}
         source={source}
         paused={!playing}
-        videoAspectRatio={vlcAspectRatio}
         autoplay
         playInBackground
         onError={onError}
