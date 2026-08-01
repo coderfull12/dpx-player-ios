@@ -200,6 +200,23 @@ export default function BrowseScreen({ route, navigation }) {
   // channel's category: browsing away from it while it stayed active was
   // rendered impossible.
   const restoredThisVisitRef = useRef(false);
+  // Distinguishes a genuine "left Live TV and came back" from the very
+  // first time this screen sees liveItem get set — which, on a cold app
+  // launch, happens automatically a moment later when the last-played
+  // channel auto-resumes (see the [tab] effect below). That first pass
+  // isn't a "return visit" at all, but it still made activeCat jump to the
+  // resumed channel's category and this effect's forced scrolling then
+  // yanked the sidebar/channel list away from their natural top position —
+  // the sidebar lost Favorites/Recently Viewed off the top, and the channel
+  // list's top row ended up partially scrolled past. Only force a SCROLL on
+  // an actual return (isFocused having gone false at least once already);
+  // the category itself still gets corrected either way, just without
+  // moving anything on that very first pass.
+  const hasLeftLiveRef = useRef(false);
+  useEffect(() => {
+    if (isFocused || tab !== 'live') return;
+    hasLeftLiveRef.current = true;
+  }, [isFocused, tab]);
   useEffect(() => {
     if (!isFocused) { restoredThisVisitRef.current = false; return; }
     if (tab !== 'live' || !liveItem || restoredThisVisitRef.current) return;
@@ -232,7 +249,7 @@ export default function BrowseScreen({ route, navigation }) {
       const rawIdx = categories.findIndex((c) => c.category_id === liveItem.catId);
       if (rawIdx >= 0) catIdx = rawIdx + 2;
     }
-    if (catIdx >= 0) catListRef.current?.scrollToIndex({ index: catIdx, animated: false, viewPosition: 0 });
+    if (hasLeftLiveRef.current && catIdx >= 0) catListRef.current?.scrollToIndex({ index: catIdx, animated: false, viewPosition: 0 });
     if (IS_TV && activeChanNode) ViewCommands.requestTVFocus(activeChanNode);
   }, [isFocused, tab, liveItem, activeCat, activeChanNode]);
 
@@ -397,10 +414,16 @@ export default function BrowseScreen({ route, navigation }) {
   // you happened to be sitting in the playing channel's own category —
   // yanking the list back to that row while you were trying to scroll
   // through it yourself.
+  // Also skipped on the very first pass for the same reason as the sidebar
+  // scroll above — see hasLeftLiveRef's comment. On a cold launch this was
+  // firing the moment the auto-resumed channel's category loaded, before
+  // the user had ever scrolled the list themselves, leaving the very top
+  // row rendered mid-scroll/partially cut off instead of sitting fully in
+  // view like a freshly opened list should.
   const scrolledThisVisitRef = useRef(false);
   useEffect(() => {
     if (!isFocused) { scrolledThisVisitRef.current = false; return; }
-    if (IS_TV || tab !== 'live' || !liveItem || activeCat !== liveItem.catId || scrolledThisVisitRef.current) return;
+    if (IS_TV || tab !== 'live' || !liveItem || activeCat !== liveItem.catId || scrolledThisVisitRef.current || !hasLeftLiveRef.current) return;
     const idx = items.findIndex((it) => Store.idOf(it) === Store.idOf(liveItem));
     if (idx >= 0) {
       liveListRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.3 });
