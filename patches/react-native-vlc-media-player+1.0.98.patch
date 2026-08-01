@@ -58,10 +58,10 @@ index 46becf5..7447262 100644
          });
  
 diff --git a/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m b/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m
-index 54e29ee..33274f4 100644
+index 54e29ee..6c82b11 100644
 --- a/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m
 +++ b/node_modules/react-native-vlc-media-player/ios/RCTVLCPlayer/RCTVLCPlayer.m
-@@ -34,12 +34,41 @@ static NSString *const playbackRate = @"rate";
+@@ -34,12 +34,44 @@ static NSString *const playbackRate = @"rate";
      BOOL _paused;
      BOOL _autoplay;
      BOOL _acceptInvalidCertificates;
@@ -79,6 +79,9 @@ index 54e29ee..33274f4 100644
 +    // of rebuilding a whole libVLC core per zap.
 +    int _lastInitType;
 +    NSDictionary * _lastInitOptions;
++    // Backing store for the C string handed to VLCMediaPlayer's
++    // setVideoAspectRatio: — see that method below for why this exists.
++    char * _aspectRatioBuf;
 +    // Desired track selection, enforced natively over several seconds — see
 +    // setDesiredTextTrack:/setDesiredAudioTrack: below. JS-side confirmed
 +    // (via logging) that it was correctly telling native "use track 3"
@@ -103,7 +106,7 @@ index 54e29ee..33274f4 100644
  
          [[NSNotificationCenter defaultCenter] addObserver:self
                                                   selector:@selector(applicationWillResignActive:)
-@@ -68,39 +97,114 @@ static NSString *const playbackRate = @"rate";
+@@ -68,39 +100,114 @@ static NSString *const playbackRate = @"rate";
          [self play];
  }
  
@@ -226,7 +229,7 @@ index 54e29ee..33274f4 100644
  
      if (initType == 1) {
          _player = [[VLCMediaPlayer alloc] init];
-@@ -113,8 +217,20 @@ static NSString *const playbackRate = @"rate";
+@@ -113,8 +220,20 @@ static NSString *const playbackRate = @"rate";
  
      VLCLibrary *library = _player.libraryInstance;
  
@@ -248,7 +251,7 @@ index 54e29ee..33274f4 100644
      library.loggers = @[consoleLogger];
  
      // Create dialog provider with custom UI to handle dialogs programmatically
-@@ -122,10 +238,14 @@ static NSString *const playbackRate = @"rate";
+@@ -122,10 +241,14 @@ static NSString *const playbackRate = @"rate";
      self.dialogProvider.customRenderer = self;
      _player.media = [VLCMedia mediaWithURL:uri];
  
@@ -266,7 +269,7 @@ index 54e29ee..33274f4 100644
  }
  
  - (void)setAutoplay:(BOOL)autoplay
-@@ -352,6 +472,22 @@ static NSString *const playbackRate = @"rate";
+@@ -352,6 +475,22 @@ static NSString *const playbackRate = @"rate";
      }
  }
  
@@ -289,7 +292,7 @@ index 54e29ee..33274f4 100644
  - (void)setSnapshotPath:(NSString*)path
  {
      if (_player)
-@@ -373,6 +509,40 @@ static NSString *const playbackRate = @"rate";
+@@ -373,6 +512,40 @@ static NSString *const playbackRate = @"rate";
      [_player setCurrentVideoSubTitleIndex:track];
  }
  
@@ -330,7 +333,7 @@ index 54e29ee..33274f4 100644
  - (void)startRecording:(NSString*)path
  {
      [_player startRecordingAtPath:path];
-@@ -398,10 +568,21 @@ static NSString *const playbackRate = @"rate";
+@@ -398,10 +571,21 @@ static NSString *const playbackRate = @"rate";
  {
      @try {
          if (_player) {
@@ -354,7 +357,36 @@ index 54e29ee..33274f4 100644
                  @"error": [NSNull null],
                  @"target": self.reactTag
              });
-@@ -526,9 +707,22 @@ static NSString *const playbackRate = @"rate";
+@@ -418,9 +602,26 @@ static NSString *const playbackRate = @"rate";
+     }
+ }
+ 
++// DPX FIX: the original implementation passed `[ratio cStringUsingEncoding:]`
++// straight to VLCMediaPlayer. Apple documents that pointer as valid only
++// "until the receiver is freed, or until the current autorelease pool is
++// emptied" — which for a method-parameter NSString is essentially
++// immediately after this call returns. VLCMediaPlayer's setVideoAspectRatio:
++// stores that raw pointer rather than copying it, so every call after the
++// first was handing libVLC an already-dangling pointer: it worked the
++// instant it was set (the memory hadn't been reused yet) and then silently
++// reverted to the default aspect once it had — exactly the "Stretch looks
++// right once, then quietly goes back to Original" symptom this was chasing.
++// No JS-side re-assertion, delay, or retry could ever fix that; it's a
++// native memory-lifetime bug. Fix: strdup a HEAP-OWNED copy that this class
++// keeps alive itself, so the pointer VLCMediaPlayer holds stays valid for as
++// long as the player does. The previous buffer is freed first so repeated
++// fit-mode toggles don't accumulate garbage.
+ - (void)setVideoAspectRatio:(NSString *)ratio{
+-    char *char_content = [ratio cStringUsingEncoding:NSASCIIStringEncoding];
+-    [_player setVideoAspectRatio:char_content];
++    if (_aspectRatioBuf) { free(_aspectRatioBuf); _aspectRatioBuf = NULL; }
++    const char *src = [ratio cStringUsingEncoding:NSASCIIStringEncoding];
++    _aspectRatioBuf = src ? strdup(src) : NULL;
++    [_player setVideoAspectRatio:_aspectRatioBuf];
+ }
+ 
+ - (void)setMuted:(BOOL)value
+@@ -526,9 +727,22 @@ static NSString *const playbackRate = @"rate";
      if (_player.media)
          [_player stop];
  

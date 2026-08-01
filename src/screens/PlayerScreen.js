@@ -8,7 +8,7 @@ import { useI18n } from '../i18n';
 import * as Store from '../store';
 import * as Xtream from '../xtream';
 import { IS_TV, useTVMediaKeys, useTVWake } from '../tv';
-import { IS_VLC, vlcFitTransform, vlcAspectRatioOption } from '../video/LiveVideoView';
+import { IS_VLC, vlcFitTransform, vlcAspectRatioFor } from '../video/LiveVideoView';
 import TVFocusable from '../components/TVFocusable';
 import CloseX from '../components/CloseX';
 import { getSubtitleStyle, getCachedSubtitleStyle, setSubtitleStyle, SIZE_OPTS, BG_OPTS, vlcSubtitleInitOptions } from '../subtitleStyle';
@@ -103,9 +103,6 @@ export default function PlayerScreen({ route, navigation }) {
   const [subStylePanel, setSubStylePanel] = useState(false); // separate from trackPanel — its own button
   const [res, setRes] = useState(null); // { w, h } — for the quality badge
   const [fit, setFit] = useState('fill'); // default Stretch | 'contain' (Original) | 'cover' (Fill)
-  // Stretch/Fill/Original on iOS are pure JS transforms over VLC's default
-  // contain render — see vlcFitTransform's comment in LiveVideoView.js for
-  // why nothing here touches VLC's native aspect handling any more.
   // { dir: 1 | -1, label: '2x'|'4x'|'6x'|'8x' } while actively seeking, else
   // null — drives the big center speed-pill overlay.
   const [seekIndicator, setSeekIndicator] = useState(null);
@@ -281,23 +278,10 @@ export default function PlayerScreen({ route, navigation }) {
   // reload — deps are subStyle's scalars, not the object, since a fresh
   // object identity with the same contents (the async storage read
   // re-confirming the cached value) must not count as a change.
-  // `aspectOpt` joins the Stretch init option here for the same reason the
-  // subtitle style does: it can only be applied at player creation (see
-  // vlcAspectRatioOption), so switching to/from Stretch has to recreate the
-  // player. cycleFit routes that through the same freeze-frame + resume
-  // path applySubStyle uses, so playback position survives the reload.
-  const aspectOpt = IS_VLC ? vlcAspectRatioOption(fit, winW, winH).join('|') : '';
   const vlcSource = useMemo(
-    () => ({
-      uri: url,
-      initOptions: [
-        `--http-user-agent=${USER_AGENT}`,
-        ...vlcSubtitleInitOptions(subStyle),
-        ...(aspectOpt ? aspectOpt.split('|') : []),
-      ],
-    }),
+    () => ({ uri: url, initOptions: [`--http-user-agent=${USER_AGENT}`, ...vlcSubtitleInitOptions(subStyle)] }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [url, subStyle.sizeScale, subStyle.background, aspectOpt]
+    [url, subStyle.sizeScale, subStyle.background]
   );
 
   // ── iOS/VLC: drives the exact same state (loading/duration/currentTime/
@@ -594,22 +578,7 @@ export default function PlayerScreen({ route, navigation }) {
     setTrackPanel(null);
     bumpControls();
   }
-  function cycleFit() {
-    setFit((f) => {
-      const next = f === 'contain' ? 'cover' : f === 'cover' ? 'fill' : 'contain';
-      // Entering or leaving Stretch changes the init options, which
-      // recreates the VLC player and would otherwise restart the video
-      // from 0:00. Stash the current position so onVlcLoad seeks straight
-      // back to it — the same mechanism a subtitle-style change uses.
-      // Only for VOD: live has no position to preserve, and only on iOS,
-      // since Android never recreates anything for a fit change.
-      if (IS_VLC && !isLive && (f === 'fill' || next === 'fill')) {
-        pendingStyleResume.current = lastPos.current || currentTime;
-      }
-      return next;
-    });
-    bumpControls();
-  }
+  function cycleFit() { setFit((f) => (f === 'contain' ? 'cover' : f === 'cover' ? 'fill' : 'contain')); bumpControls(); }
 
   // "Play Next Episode" — auto-advances after NEXT_EP_COUNTDOWN_SEC unless
   // the user picks Play Now or Cancel first, same pattern as every major
@@ -753,10 +722,14 @@ export default function PlayerScreen({ route, navigation }) {
   const shownFrac = scrubFrac !== null ? scrubFrac : (duration ? Math.min(1, currentTime / duration) : 0);
   const shownTime = scrubFrac !== null ? scrubFrac * (duration || 0) : currentTime;
 
-  // All three fit modes are JS transforms over VLC's default contain
-  // render — shared with the live player so both behave identically. This
-  // screen's player fills the window, so the window IS its box.
+  // Fill/crop (cover) is a JS transform over VLC's default contain render —
+  // shared with the live player so both behave identically. This screen's
+  // player fills the window, so the window IS its box. Stretch is a live
+  // videoAspectRatio prop instead — see LiveVideoView.js's block comment
+  // for why that's reliable now (the library's own native aspect-ratio
+  // handling had a memory bug, now patched, that made it look unreliable).
   const vlcFit = IS_VLC ? vlcFitTransform(fit, res, winW, winH) : [];
+  const vlcAspectRatio = IS_VLC ? vlcAspectRatioFor(fit, winW, winH) : undefined;
 
   return (
     <View style={styles.wrap}>
@@ -767,6 +740,7 @@ export default function PlayerScreen({ route, navigation }) {
             style={[StyleSheet.absoluteFill, { transform: vlcFit }]}
             source={vlcSource}
             paused={!playing}
+            videoAspectRatio={vlcAspectRatio}
             autoplay
             onLoad={onVlcLoad}
             onProgress={onVlcProgress}
