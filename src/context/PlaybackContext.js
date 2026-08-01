@@ -90,6 +90,10 @@ export function PlaybackProvider({ children }) {
     const sameChannel = liveItem && Store.idOf(liveItem) === Store.idOf(item);
     Store.addRecent(item);
     lastLiveRef.current = item;
+    // Also persisted, so "where I was" survives the app being closed, not
+    // just navigation within a session. Fire-and-forget: nothing here waits
+    // on storage, and a failed write only costs the resume hint.
+    Store.setLastLiveChannel(item);
     setLiveItem(item);
     if (list) setLiveList(list);
     const willSkip = sameChannel && !playError && (!IS_VLC || liveLoadedRef.current);

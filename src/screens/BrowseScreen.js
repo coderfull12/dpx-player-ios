@@ -329,9 +329,21 @@ export default function BrowseScreen({ route, navigation }) {
       // on TV guarantees the page is fully painted and idle before the stream
       // starts — the page opens instantly, the video follows a beat later.
       let timer;
+      let cancelled = false;
       const task = InteractionManager.runAfterInteractions(() => {
-        const start = () => {
-          const last = getLastLive();
+        const start = async () => {
+          // In-memory first (instant, covers Hub ⇄ Live TV within a
+          // session), then the persisted one, which is what makes the app
+          // reopen on the channel you were last watching instead of the
+          // first channel of the first category. The stored read is async,
+          // so re-check nothing started playing (and that this effect
+          // wasn't torn down) while it was in flight.
+          let last = getLastLive();
+          if (!last) {
+            const stored = await Store.getLastLiveChannel();
+            if (cancelled || getLastLive()) return;
+            last = stored;
+          }
           if (last) {
             // Resuming needs its own category's channel list too — playLive(item)
             // with no second argument leaves liveList empty, which is why the
@@ -346,7 +358,7 @@ export default function BrowseScreen({ route, navigation }) {
         };
         if (IS_TV) timer = setTimeout(start, 700); else start();
       });
-      return () => { task.cancel(); clearTimeout(timer); };
+      return () => { cancelled = true; task.cancel(); clearTimeout(timer); };
     }
   }, [tab]);
 

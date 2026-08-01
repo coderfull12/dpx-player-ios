@@ -198,4 +198,39 @@ export async function getLastPlaylistId() {
   try { return await AsyncStorage.getItem('dpx_last_playlist'); } catch (e) { return null; }
 }
 
+// ── Last-watched live channel ──
+// The playing channel was only ever held in memory (PlaybackContext's
+// lastLiveRef), so it survived Hub ⇄ Live TV but not an app restart —
+// reopening the app dropped you on the first channel of the first category
+// instead of what you were actually watching. Persisted per playlist, since
+// a channel from one playlist is meaningless in another.
+//
+// Deliberately NOT part of the cloud sync snapshot: it's a device-local "where
+// was I" marker, not watch data worth uploading, and a playlist belongs to one
+// device anyway. Keeping it out also leaves the synced payload unchanged.
+function lastLiveKey(playlistId) { return 'dpx_lastlive_' + playlistId; }
+// The open playlist's id, so callers that have no reason to know it (the
+// playback context just plays channels) don't have to thread it through.
+// startSync sets this when a playlist is opened, before anything can play.
+function currentPlaylistId(explicit) {
+  return explicit != null ? explicit : (syncCtx ? syncCtx.playlistId : null);
+}
+export async function setLastLiveChannel(item, playlistId) {
+  const plId = currentPlaylistId(playlistId);
+  if (plId == null || !item) return;
+  try { await AsyncStorage.setItem(lastLiveKey(plId), JSON.stringify(item)); } catch (e) {}
+}
+export async function getLastLiveChannel(playlistId) {
+  const plId = currentPlaylistId(playlistId);
+  if (plId == null) return null;
+  try {
+    const v = await AsyncStorage.getItem(lastLiveKey(plId));
+    const parsed = v ? JSON.parse(v) : null;
+    // Only useful if it still has what playback needs; a half-written or
+    // older-shape entry should read as "nothing remembered", not crash a
+    // launch.
+    return parsed?.url && parsed?.streamId != null ? parsed : null;
+  } catch (e) { return null; }
+}
+
 export { idOf };
