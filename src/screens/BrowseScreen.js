@@ -189,8 +189,19 @@ export default function BrowseScreen({ route, navigation }) {
   // re-request focus on it explicitly whenever this screen regains focus.
   const [activeChanNode, setActiveChanNode] = useState(null);
   const activeChanCb = useCallback((n) => { if (n) setActiveChanNode(n); }, []);
+  // Runs the category/focus restore below AT MOST once per visit to this
+  // screen — reset to false the moment focus is lost, flipped true once the
+  // restore has actually landed on the right category. Without this, the
+  // effect fired on EVERY activeCat change for ANY reason, including the
+  // user manually tapping a different category while still on this screen —
+  // which it read as "sidebar drifted, snap it back", instantly reverting
+  // the tap. That's what made categories look "stuck" on the playing
+  // channel's category: browsing away from it while it stayed active was
+  // rendered impossible.
+  const restoredThisVisitRef = useRef(false);
   useEffect(() => {
-    if (!isFocused || tab !== 'live' || !liveItem) return;
+    if (!isFocused) { restoredThisVisitRef.current = false; return; }
+    if (tab !== 'live' || !liveItem || restoredThisVisitRef.current) return;
     // Exiting the fullscreen live player back to Browse doesn't go through
     // the tab-switch effect below (the tab never actually changed), so if
     // you'd browsed to a DIFFERENT category before going fullscreen, the
@@ -207,6 +218,7 @@ export default function BrowseScreen({ route, navigation }) {
     // effect below never refires), and phones need their sidebar/category
     // corrected here too, not just TV's focus ring.
     if (activeCat !== liveItem.catId) { selectCategory(liveItem.catId, true); return; }
+    restoredThisVisitRef.current = true; // only mark done once the category truly matches
     if (IS_TV && activeChanNode) ViewCommands.requestTVFocus(activeChanNode);
   }, [isFocused, tab, liveItem, activeCat, activeChanNode]);
 
@@ -364,10 +376,22 @@ export default function BrowseScreen({ route, navigation }) {
   // otherwise the category is right but the row itself could be off-screen,
   // still reading as "lost my place". getItemLayout on this list makes
   // scrollToIndex synchronous/reliable even before the row has rendered.
+  //
+  // Same one-shot-per-visit gating as the category restore above, and for
+  // the same reason: without it, this re-scrolled every time `items`
+  // changed for ANY reason (toggling a favorite, list refresh) as long as
+  // you happened to be sitting in the playing channel's own category —
+  // yanking the list back to that row while you were trying to scroll
+  // through it yourself.
+  const scrolledThisVisitRef = useRef(false);
   useEffect(() => {
-    if (IS_TV || !isFocused || tab !== 'live' || !liveItem || activeCat !== liveItem.catId) return;
+    if (!isFocused) { scrolledThisVisitRef.current = false; return; }
+    if (IS_TV || tab !== 'live' || !liveItem || activeCat !== liveItem.catId || scrolledThisVisitRef.current) return;
     const idx = items.findIndex((it) => Store.idOf(it) === Store.idOf(liveItem));
-    if (idx >= 0) liveListRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.3 });
+    if (idx >= 0) {
+      liveListRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.3 });
+      scrolledThisVisitRef.current = true;
+    }
   }, [isFocused, tab, liveItem, activeCat, items]);
 
   async function selectLiveChannel(it) {
