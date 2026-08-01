@@ -38,7 +38,22 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   // opens (channel zap = new size). Only used to compute the "cover" scale
   // below — "Stretch" only needs the CONTAINER's ratio, not the source's.
   const [videoSize, setVideoSize] = useState(null);
-  const { width: winW, height: winH } = useWindowDimensions();
+  // The player's OWN box, measured from the wrapper below — not the window.
+  // Stretch/cover have to be computed against the space this view actually
+  // occupies: fullscreen that happens to equal the window, but the mini
+  // player is a small panel with a completely different shape, and using
+  // window dimensions there produced an aspect ratio that didn't match its
+  // box, so "Stretch" still left bars down the sides. Falls back to the
+  // window until the first layout pass reports real numbers.
+  const win = useWindowDimensions();
+  const [boxSize, setBoxSize] = useState(null);
+  const onBoxLayout = (e) => {
+    const { width, height } = e.nativeEvent.layout;
+    if (!width || !height) return;
+    setBoxSize((prev) => (prev && prev.w === width && prev.h === height ? prev : { w: width, h: height }));
+  };
+  const winW = boxSize?.w || win.width;
+  const winH = boxSize?.h || win.height;
   const vlcAspectRatio = contentFit === 'fill' && winW && winH ? `${Math.round(winW)}:${Math.round(winH)}` : undefined;
   // Memoized so this object keeps the SAME reference across renders that
   // don't actually change uri/headers/subtitleStyle — an inline
@@ -185,7 +200,7 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   }
 
   return (
-    <View style={[StyleSheet.absoluteFill, style, { overflow: 'hidden' }]}>
+    <View style={[StyleSheet.absoluteFill, style, { overflow: 'hidden' }]} onLayout={onBoxLayout}>
       <VLCPlayer
         ref={vlcRef}
         style={[StyleSheet.absoluteFill, { transform: [{ scale: coverScale }] }]}
