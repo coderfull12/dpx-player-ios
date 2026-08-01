@@ -8,7 +8,7 @@ import { useI18n } from '../i18n';
 import * as Store from '../store';
 import * as Xtream from '../xtream';
 import { IS_TV, useTVMediaKeys, useTVWake } from '../tv';
-import { IS_VLC, vlcFitTransform } from '../video/LiveVideoView';
+import { IS_VLC, vlcFitTransform, vlcAspectRatioOption } from '../video/LiveVideoView';
 import TVFocusable from '../components/TVFocusable';
 import CloseX from '../components/CloseX';
 import { getSubtitleStyle, getCachedSubtitleStyle, setSubtitleStyle, SIZE_OPTS, BG_OPTS, vlcSubtitleInitOptions } from '../subtitleStyle';
@@ -281,10 +281,23 @@ export default function PlayerScreen({ route, navigation }) {
   // reload — deps are subStyle's scalars, not the object, since a fresh
   // object identity with the same contents (the async storage read
   // re-confirming the cached value) must not count as a change.
+  // `aspectOpt` joins the Stretch init option here for the same reason the
+  // subtitle style does: it can only be applied at player creation (see
+  // vlcAspectRatioOption), so switching to/from Stretch has to recreate the
+  // player. cycleFit routes that through the same freeze-frame + resume
+  // path applySubStyle uses, so playback position survives the reload.
+  const aspectOpt = IS_VLC ? vlcAspectRatioOption(fit, winW, winH).join('|') : '';
   const vlcSource = useMemo(
-    () => ({ uri: url, initOptions: [`--http-user-agent=${USER_AGENT}`, ...vlcSubtitleInitOptions(subStyle)] }),
+    () => ({
+      uri: url,
+      initOptions: [
+        `--http-user-agent=${USER_AGENT}`,
+        ...vlcSubtitleInitOptions(subStyle),
+        ...(aspectOpt ? aspectOpt.split('|') : []),
+      ],
+    }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [url, subStyle.sizeScale, subStyle.background]
+    [url, subStyle.sizeScale, subStyle.background, aspectOpt]
   );
 
   // ── iOS/VLC: drives the exact same state (loading/duration/currentTime/
@@ -581,7 +594,22 @@ export default function PlayerScreen({ route, navigation }) {
     setTrackPanel(null);
     bumpControls();
   }
-  function cycleFit() { setFit((f) => (f === 'contain' ? 'cover' : f === 'cover' ? 'fill' : 'contain')); bumpControls(); }
+  function cycleFit() {
+    setFit((f) => {
+      const next = f === 'contain' ? 'cover' : f === 'cover' ? 'fill' : 'contain';
+      // Entering or leaving Stretch changes the init options, which
+      // recreates the VLC player and would otherwise restart the video
+      // from 0:00. Stash the current position so onVlcLoad seeks straight
+      // back to it — the same mechanism a subtitle-style change uses.
+      // Only for VOD: live has no position to preserve, and only on iOS,
+      // since Android never recreates anything for a fit change.
+      if (IS_VLC && !isLive && (f === 'fill' || next === 'fill')) {
+        pendingStyleResume.current = lastPos.current || currentTime;
+      }
+      return next;
+    });
+    bumpControls();
+  }
 
   // "Play Next Episode" — auto-advances after NEXT_EP_COUNTDOWN_SEC unless
   // the user picks Play Now or Cancel first, same pattern as every major
