@@ -190,7 +190,7 @@ export default function BrowseScreen({ route, navigation }) {
   const [activeChanNode, setActiveChanNode] = useState(null);
   const activeChanCb = useCallback((n) => { if (n) setActiveChanNode(n); }, []);
   useEffect(() => {
-    if (!IS_TV || !isFocused || tab !== 'live' || !liveItem) return;
+    if (!isFocused || tab !== 'live' || !liveItem) return;
     // Exiting the fullscreen live player back to Browse doesn't go through
     // the tab-switch effect below (the tab never actually changed), so if
     // you'd browsed to a DIFFERENT category before going fullscreen, the
@@ -199,8 +199,15 @@ export default function BrowseScreen({ route, navigation }) {
     // first; the channel list re-render that follows re-fires activeChanCb
     // on the correct row, which re-triggers this same effect to finish the
     // job below.
+    //
+    // This used to be IS_TV-only, on the assumption phones didn't need it
+    // because they have no D-pad focus to restore — but that missed that
+    // going Hub → Live TV → Hub → Live TV again ALSO hits exactly this path
+    // (tab param stays 'live' the whole round trip, so the [tab]-keyed
+    // effect below never refires), and phones need their sidebar/category
+    // corrected here too, not just TV's focus ring.
     if (activeCat !== liveItem.catId) { selectCategory(liveItem.catId, true); return; }
-    if (activeChanNode) ViewCommands.requestTVFocus(activeChanNode);
+    if (IS_TV && activeChanNode) ViewCommands.requestTVFocus(activeChanNode);
   }, [isFocused, tab, liveItem, activeCat, activeChanNode]);
 
   // Same idea, one level up: pressing UP from the content list's TOP row
@@ -351,6 +358,17 @@ export default function BrowseScreen({ route, navigation }) {
     if (!unlocked) list = list.filter((it) => !itemIsAdult(it));
     return list;
   }, [searchItems, activeCat, catItems, favItems, recentItems, unlocked]);
+
+  // Phone has no D-pad focus ring to restore, but it does need the channel
+  // LIST scrolled to the playing channel's row once its category is back —
+  // otherwise the category is right but the row itself could be off-screen,
+  // still reading as "lost my place". getItemLayout on this list makes
+  // scrollToIndex synchronous/reliable even before the row has rendered.
+  useEffect(() => {
+    if (IS_TV || !isFocused || tab !== 'live' || !liveItem || activeCat !== liveItem.catId) return;
+    const idx = items.findIndex((it) => Store.idOf(it) === Store.idOf(liveItem));
+    if (idx >= 0) liveListRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.3 });
+  }, [isFocused, tab, liveItem, activeCat, items]);
 
   async function selectLiveChannel(it) {
     if (!unlocked && itemIsAdult(it) && !(await unlockIfNeeded({ category_name: it.name }))) return;
