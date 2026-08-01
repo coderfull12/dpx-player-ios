@@ -903,7 +903,10 @@ function MiniPlayerPanel({ item, player, liveUri, liveHeaders, livePlaying, onLi
           // black until closing it freed the mini's connection. Only one VLC
           // instance may ever be live at a time; remounting on refocus
           // reconnects the mini (the documented trade-off on this platform).
-          <LiveVideoView key={`mini-${focused}`} player={player} uri={liveUri} headers={liveHeaders} playing={livePlaying} onError={onLiveError} onLoad={onLiveLoaded} style={StyleSheet.absoluteFill} contentFit="cover" />
+          // iOS mini player uses Stretch ("fill") instead of the crop/cover
+          // used everywhere else — a deliberate one-off requested for this
+          // spot only. Android's mini player keeps cover, unchanged.
+          <LiveVideoView key={`mini-${focused}`} player={player} uri={liveUri} headers={liveHeaders} playing={livePlaying} onError={onLiveError} onLoad={onLiveLoaded} style={StyleSheet.absoluteFill} contentFit={IS_VLC ? 'fill' : 'cover'} />
         ) : (
           <View style={miniStyles.videoPh}><Ionicons name="radio-outline" size={22} color={COLORS.muted} /></View>
         )}
