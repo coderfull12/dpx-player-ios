@@ -166,6 +166,7 @@ export default function BrowseScreen({ route, navigation }) {
   // of the new, possibly shorter list) instead of starting at the top.
   const liveListRef = useRef(null);
   const gridListRef = useRef(null);
+  const catListRef = useRef(null);
   const loadSeq = useRef(0);
   const searchT = useRef(null);
   const searchSeq = useRef(0); // bumped on every new query/tab switch so a stale in-flight search can't overwrite fresher results
@@ -219,6 +220,19 @@ export default function BrowseScreen({ route, navigation }) {
     // corrected here too, not just TV's focus ring.
     if (activeCat !== liveItem.catId) { selectCategory(liveItem.catId, true); return; }
     restoredThisVisitRef.current = true; // only mark done once the category truly matches
+    // Sidebar itself wasn't scrolling to show the restored category — it
+    // could be highlighted correctly but sitting off-screen, several rows
+    // below whatever the sidebar happened to be scrolled to. viewPosition 0
+    // pins it to the TOP of the visible sidebar, same as the reference
+    // screenshot, rather than just "somewhere visible".
+    let catIdx = -1;
+    if (liveItem.catId === FAVS) catIdx = 0;
+    else if (liveItem.catId === RECENT) catIdx = 1;
+    else {
+      const rawIdx = categories.findIndex((c) => c.category_id === liveItem.catId);
+      if (rawIdx >= 0) catIdx = rawIdx + 2;
+    }
+    if (catIdx >= 0) catListRef.current?.scrollToIndex({ index: catIdx, animated: false, viewPosition: 0 });
     if (IS_TV && activeChanNode) ViewCommands.requestTVFocus(activeChanNode);
   }, [isFocused, tab, liveItem, activeCat, activeChanNode]);
 
@@ -507,6 +521,7 @@ export default function BrowseScreen({ route, navigation }) {
         {/* ── LEFT SIDEBAR — categories ── */}
         <View style={[styles.sidebar, tab === 'live' ? styles.sidebarLive : styles.sidebarGrid]}>
           <FlatList
+            ref={catListRef}
             data={[{ category_id: FAVS, category_name: t('favorites') }, { category_id: RECENT, category_name: t('recentlyViewed') }, ...categories]}
             keyExtractor={(c) => c.category_id}
             // TRUE on purpose — confirmed on a real 1GB-RAM box that leaving
