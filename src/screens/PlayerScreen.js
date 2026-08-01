@@ -722,12 +722,14 @@ export default function PlayerScreen({ route, navigation }) {
   const shownFrac = scrubFrac !== null ? scrubFrac : (duration ? Math.min(1, currentTime / duration) : 0);
   const shownTime = scrubFrac !== null ? scrubFrac * (duration || 0) : currentTime;
 
-  // Fill/crop (cover) is a JS transform over VLC's default contain render —
-  // shared with the live player so both behave identically. This screen's
-  // player fills the window, so the window IS its box. Stretch is a live
-  // videoAspectRatio prop instead — see LiveVideoView.js's block comment
-  // for why that's reliable now (the library's own native aspect-ratio
-  // handling had a memory bug, now patched, that made it look unreliable).
+  // On iOS `fit` is always 'fill' (the picture-mode button is hidden for
+  // IS_VLC — see the button's own comment below) so videoAspectRatio is
+  // set once, at player creation, and never needs a later correction —
+  // see LiveVideoView.js's block comment for why that distinction matters.
+  // vlcFitTransform's 'cover' branch is dead code on this screen as a
+  // result (kept only because the function is shared with LiveVideoView.js,
+  // where the exact same reasoning applies) — Android never touches it at
+  // all, it drives contentFit="cover" straight through expo-video instead.
   const vlcFit = IS_VLC ? vlcFitTransform(fit, res, winW, winH) : [];
   const vlcAspectRatio = IS_VLC ? vlcAspectRatioFor(fit, winW, winH) : undefined;
 
@@ -840,10 +842,16 @@ export default function PlayerScreen({ route, navigation }) {
           <View style={styles.topBar}>
             <Text style={styles.nameText} numberOfLines={1}>{name}{isLive ? ' · LIVE' : ''}</Text>
             {quality ? <Text style={styles.qualityTag}>{quality}</Text> : null}
-            <TVFocusable style={styles.fitBtn} onPress={cycleFit} hitSlop={8}>
-              <Ionicons name="scan-outline" size={IS_TV ? 16 : 14} color="#fff" style={{ marginRight: 5 }} />
-              <Text style={styles.fitTxt}>{fitLabel}</Text>
-            </TVFocusable>
+            {/* iOS/VLC always plays Stretch now — see LivePlayerScreen.js's
+                comment on the same button for why the toggle was removed
+                there instead of fixed. Android's picture-mode button is
+                unaffected. */}
+            {!IS_VLC ? (
+              <TVFocusable style={styles.fitBtn} onPress={cycleFit} hitSlop={8}>
+                <Ionicons name="scan-outline" size={IS_TV ? 16 : 14} color="#fff" style={{ marginRight: 5 }} />
+                <Text style={styles.fitTxt}>{fitLabel}</Text>
+              </TVFocusable>
+            ) : null}
             <CloseX onPress={() => navigation.goBack()} style={styles.closeBtn} size={IS_TV ? 18 : 16} />
           </View>
 

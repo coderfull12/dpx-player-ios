@@ -35,7 +35,8 @@ export function vlcFitTransform(contentFit, videoSize, boxW, boxH) {
 }
 
 /** `"W:H"` for Stretch, passed to VLCPlayer's `videoAspectRatio` prop — see
- * the block comment below for why this is safe to use as a live prop now.
+ * the block comment below for why this must only ever be set once, at
+ * player creation, never as a later correction.
  */
 export function vlcAspectRatioFor(contentFit, boxW, boxH) {
   if (contentFit !== 'fill' || !boxW || !boxH) return undefined;
@@ -49,33 +50,38 @@ export function vlcAspectRatioFor(contentFit, boxW, boxH) {
 // no-op: the Stretch/Fill/Original button changed its own label (plain JS
 // state) but never touched the picture.
 //
-// videoAspectRatio (the one native resize lever that DOES exist) looked
-// unreliable for a long time — it would apply once and then silently
-// revert after the modes were cycled, no matter how it was re-asserted
-// (immediately, delayed, both). Root-caused by actually reading the native
-// implementation rather than continuing to patch around it: RCTVLCPlayer.m
-// was handing VLCMediaPlayer a C string from `cStringUsingEncoding:`, which
-// Apple documents as valid only until the current autorelease pool empties
-// — i.e. almost immediately after the call returns. VLCMediaPlayer stores
-// that raw pointer rather than copying it, so every set after the first was
-// a dangling pointer: it worked instantly (before the memory was reused)
-// and then read garbage later. No JS timing fix could ever have solved a
-// native memory bug — this project's `patches/react-native-vlc-media-player`
-// patch now makes RCTVLCPlayer.m keep a heap-owned copy alive for the
-// player's lifetime, the same technique already used there for reliable
-// track selection. With the actual bug fixed, videoAspectRatio behaves like
-// any other prop on this component (paused, source, audioTrack) — a normal
-// live update, no reload needed.
+// videoAspectRatio (the one native resize lever that DOES exist) had TWO
+// separate bugs stacked on top of each other, found one at a time:
 //
-//   - Original (contain): videoAspectRatio left unset — VLC's default
-//     already IS contain.
-//   - Stretch (fill): videoAspectRatio set to the box's own "W:H" — VLC
-//     assumes the video has that ratio and fits it exactly, distorting the
-//     picture to fill every pixel if the source ratio differs.
-//   - Fill/crop (cover): still a pure JS transform (vlcFitTransform) — no
-//     native crop mode exists, so this scales the default letterboxed
-//     render up until the bars are pushed off-screen, clipped by the
-//     wrapper's overflow:hidden.
+// 1) RCTVLCPlayer.m was handing VLCMediaPlayer a C string from
+//    `cStringUsingEncoding:`, which Apple documents as valid only until the
+//    current autorelease pool empties — i.e. almost immediately after the
+//    call returns. VLCMediaPlayer stores that raw pointer rather than
+//    copying it, so it worked instantly (before the memory was reused) and
+//    read garbage later. Fixed in `patches/react-native-vlc-media-player`:
+//    RCTVLCPlayer.m now keeps a heap-owned copy alive for the player's
+//    lifetime, the same technique already used there for track selection.
+//
+// 2) Even with that fixed, changing videoAspectRatio on a player that's
+//    ALREADY RUNNING doesn't reliably re-layout the picture — confirmed as
+//    a known libVLC limitation (aspect-ratio changes not taking effect on
+//    an active vout), not something either side of the RN bridge controls.
+//    It only reliably applies at the moment a player is first created.
+//    This is why Stretch was perfect on first load but broke the moment it
+//    was re-selected after switching away from it, and why the mini player
+//    (whose real box size isn't known until a layout pass after the player
+//    already started) could never self-correct once running.
+//
+// Given (2), the only way to make Stretch reliable is to never need a live
+// correction at all — so on iOS, Stretch is no longer a toggle. There is no
+// picture-mode button on iOS any more (LivePlayerScreen.js / PlayerScreen.js
+// hide it, gated on IS_VLC); the app always plays Stretch there, and
+// contentFit reaching this component is always 'fill'. Android is
+// unaffected — its picture-mode button still cycles Original/Fill/Stretch
+// normally, since expo-video's contentFit has none of these problems.
+// videoAspectRatio is therefore only ever set ONCE, at player creation, and
+// the one remaining requirement is that the box size be known BEFORE that
+// creation — see the render below.
 //
 // `onError` fires once per failed load, same trigger point PlaybackContext's
 // fallback-retry chain already reacts to on Android via the expo-video
@@ -205,29 +211,37 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   if (!uri) return null;
 
   const fitTransform = vlcFitTransform(contentFit, videoSize, winW, winH);
-  // Falls back to the window (via winW/winH above) until the first layout
-  // pass reports the real box — no need to hold the player back waiting for
-  // it now that Stretch is a live prop update rather than something baked
-  // in at creation: if the fallback was briefly wrong, the very next render
-  // (with the real box size) just corrects videoAspectRatio in place, no
-  // reload involved.
   const vlcAspectRatio = vlcAspectRatioFor(contentFit, winW, winH);
 
   return (
     <View style={[StyleSheet.absoluteFill, style, { overflow: 'hidden' }]} onLayout={onBoxLayout}>
-      <VLCPlayer
-        ref={vlcRef}
-        style={[StyleSheet.absoluteFill, { transform: fitTransform }]}
-        source={source}
-        paused={!playing}
-        videoAspectRatio={vlcAspectRatio}
-        autoplay
-        playInBackground
-        onError={onError}
-        onLoad={handleLoad}
-        audioTrack={audioTrackId != null ? audioTrackId : undefined}
-        textTrack={subtitleTrackId != null ? subtitleTrackId : -1}
-      />
+      {/* Held back for one layout pass until the box has been measured.
+          videoAspectRatio only ever applies reliably at the moment a
+          player is CREATED — confirmed as a known libVLC limitation, not
+          an RN-bridge timing issue — so mounting before the real box size
+          is known would build the player with the wrong ratio (the
+          window's) and there'd be no reliable way to correct it after.
+          That was invisible in fullscreen (its box already IS the window),
+          but the mini player has a completely different shape, and it's
+          exactly why it always needed a fullscreen-and-back round trip to
+          look right — that round trip was the only thing that ever
+          recreated the player AFTER its real size was known. Waiting here
+          costs one frame and gets it right immediately instead. */}
+      {boxSize ? (
+        <VLCPlayer
+          ref={vlcRef}
+          style={[StyleSheet.absoluteFill, { transform: fitTransform }]}
+          source={source}
+          paused={!playing}
+          videoAspectRatio={vlcAspectRatio}
+          autoplay
+          playInBackground
+          onError={onError}
+          onLoad={handleLoad}
+          audioTrack={audioTrackId != null ? audioTrackId : undefined}
+          textTrack={subtitleTrackId != null ? subtitleTrackId : -1}
+        />
+      ) : null}
     </View>
   );
 }

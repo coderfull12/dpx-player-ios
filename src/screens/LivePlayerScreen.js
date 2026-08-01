@@ -281,10 +281,18 @@ export default function LivePlayerScreen({ navigation }) {
                 <Ionicons name="color-palette-outline" size={18} color="#fff" />
               </TVFocusable>
             ) : null}
-            <TVFocusable style={styles.fitBtn} onPress={cycleFit} hitSlop={8}>
-              <Ionicons name="scan-outline" size={15} color="#fff" style={{ marginRight: 5 }} />
-              <Text style={styles.fitTxt}>{fitLabel(fit, t)}</Text>
-            </TVFocusable>
+            {/* iOS/VLC always plays Stretch now — no toggle. libVLC's aspect
+                handling only ever applies reliably at player creation, not
+                as a live correction, so "toggle back and forth" was
+                fundamentally unreliable there. Removing the choice removes
+                the failure case entirely; Android's picture-mode button is
+                unaffected. */}
+            {!IS_VLC ? (
+              <TVFocusable style={styles.fitBtn} onPress={cycleFit} hitSlop={8}>
+                <Ionicons name="scan-outline" size={15} color="#fff" style={{ marginRight: 5 }} />
+                <Text style={styles.fitTxt}>{fitLabel(fit, t)}</Text>
+              </TVFocusable>
+            ) : null}
             <TVFocusable style={styles.iconBtn} onPress={openChannelList} hitSlop={8}>
               <Ionicons name="list-outline" size={20} color="#fff" />
             </TVFocusable>
