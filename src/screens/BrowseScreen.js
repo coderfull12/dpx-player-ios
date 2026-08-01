@@ -167,6 +167,13 @@ export default function BrowseScreen({ route, navigation }) {
   const liveListRef = useRef(null);
   const gridListRef = useRef(null);
   const catListRef = useRef(null);
+  // Remembers the last category actually browsed on EACH tab (keyed by tab
+  // name), independent of Live TV's own liveItem-based restore below. Without
+  // this, switching Live TV → Movies → Live TV → Movies always reset Movies
+  // back to its first category, because the [tab] effect had no memory of
+  // where you'd been — it only ever knew "the very first category" or, for
+  // Live TV specifically, "whatever's currently playing".
+  const lastCatByTab = useRef({});
   const loadSeq = useRef(0);
   const searchT = useRef(null);
   const searchSeq = useRef(0); // bumped on every new query/tab switch so a stale in-flight search can't overwrite fresher results
@@ -208,15 +215,32 @@ export default function BrowseScreen({ route, navigation }) {
   // resumed channel's category and this effect's forced scrolling then
   // yanked the sidebar/channel list away from their natural top position —
   // the sidebar lost Favorites/Recently Viewed off the top, and the channel
-  // list's top row ended up partially scrolled past. Only force a SCROLL on
-  // an actual return (isFocused having gone false at least once already);
-  // the category itself still gets corrected either way, just without
-  // moving anything on that very first pass.
-  const hasLeftLiveRef = useRef(false);
+  // list's top row ended up partially scrolled past.
+  //
+  // This used to be tracked with a SEPARATE effect watching for isFocused
+  // going false — but that only counted a "leave" if it happened to fire
+  // (and be observed) via that one specific effect, which turned out
+  // unreliable across every possible way of navigating away and back
+  // (fullscreen player, search, anywhere — not just the Hub button).
+  // Simpler and airtight: this effect itself already only completes a
+  // restore pass once per focus session (restoredThisVisitRef resets on
+  // every unfocus) — so "has this effect ever finished a pass before,
+  // regardless of how we got back here" is exactly "is this a return
+  // visit", with no separate tracking needed at all.
+  const hasEverRestoredRef = useRef(false);
+  // Snapshotted the MOMENT this visit starts (isFocused flips true), before
+  // this visit's own restore pass gets a chance to flip hasEverRestoredRef
+  // itself — both this effect and the channel-list scroll effect below read
+  // this frozen value instead of hasEverRestoredRef directly, so a single
+  // shared, stable answer to "is THIS visit a return visit" survives across
+  // the several renders one restore pass can take (category correction,
+  // then category-match, then items loading for the channel-list effect).
+  // Declared BEFORE the restore effect below so it captures the snapshot
+  // first within the same commit.
+  const wasReturnVisitRef = useRef(false);
   useEffect(() => {
-    if (isFocused || tab !== 'live') return;
-    hasLeftLiveRef.current = true;
-  }, [isFocused, tab]);
+    if (isFocused) wasReturnVisitRef.current = hasEverRestoredRef.current;
+  }, [isFocused]);
   useEffect(() => {
     if (!isFocused) { restoredThisVisitRef.current = false; return; }
     if (tab !== 'live' || !liveItem || restoredThisVisitRef.current) return;
@@ -237,6 +261,8 @@ export default function BrowseScreen({ route, navigation }) {
     // corrected here too, not just TV's focus ring.
     if (activeCat !== liveItem.catId) { selectCategory(liveItem.catId, true); return; }
     restoredThisVisitRef.current = true; // only mark done once the category truly matches
+    const isReturnVisit = wasReturnVisitRef.current;
+    hasEverRestoredRef.current = true;
     // Sidebar itself wasn't scrolling to show the restored category — it
     // could be highlighted correctly but sitting off-screen, several rows
     // below whatever the sidebar happened to be scrolled to. viewPosition 0
@@ -249,7 +275,7 @@ export default function BrowseScreen({ route, navigation }) {
       const rawIdx = categories.findIndex((c) => c.category_id === liveItem.catId);
       if (rawIdx >= 0) catIdx = rawIdx + 2;
     }
-    if (hasLeftLiveRef.current && catIdx >= 0) catListRef.current?.scrollToIndex({ index: catIdx, animated: false, viewPosition: 0 });
+    if (isReturnVisit && catIdx >= 0) catListRef.current?.scrollToIndex({ index: catIdx, animated: false, viewPosition: 0 });
     if (IS_TV && activeChanNode) ViewCommands.requestTVFocus(activeChanNode);
   }, [isFocused, tab, liveItem, activeCat, activeChanNode]);
 
@@ -276,11 +302,37 @@ export default function BrowseScreen({ route, navigation }) {
     // channel's own category — defaulting to the first category every time,
     // like every other tab does, left the sidebar on the wrong category and
     // the channel list simply didn't contain the channel that was playing.
+    // Movies/Series have no liveItem to anchor to, but should still reopen
+    // wherever you last left that tab — falls back to the first category
+    // only the very first time a tab is ever visited (nothing remembered
+    // yet) or if the remembered category no longer exists in the list.
+    const remembered = lastCatByTab.current[tab];
+    const rememberedValid = remembered != null && (
+      remembered === FAVS || remembered === RECENT || categories.some((c) => c.category_id === remembered)
+    );
     const first = (tab === 'live' && liveItem?.catId)
       ? liveItem.catId
+      : rememberedValid ? remembered
       : categories.length ? categories[0].category_id : FAVS;
     selectCategory(first, true);
     refreshFavRecent();
+
+    // Scroll the sidebar so the remembered category is visible at the top,
+    // same as Live TV's restore — otherwise the right category is selected
+    // but could be sitting off-screen below wherever the sidebar happened
+    // to be scrolled to from a previous tab. Skipped when there's nothing
+    // remembered (first-ever visit to this tab): the sidebar is already at
+    // its natural top then, nothing to correct.
+    if (tab !== 'live' && rememberedValid) {
+      let catIdx = -1;
+      if (remembered === FAVS) catIdx = 0;
+      else if (remembered === RECENT) catIdx = 1;
+      else {
+        const rawIdx = categories.findIndex((c) => c.category_id === remembered);
+        if (rawIdx >= 0) catIdx = rawIdx + 2;
+      }
+      if (catIdx >= 0) catListRef.current?.scrollToIndex({ index: catIdx, animated: false, viewPosition: 0 });
+    }
 
     // Live TV: resume the last-played channel, or auto-play the first channel
     // of the first category on the very first open — always in the mini player.
@@ -348,6 +400,7 @@ export default function BrowseScreen({ route, navigation }) {
     setSearch('');
     setSearchItems(null);
     setActiveCat(catId);
+    lastCatByTab.current[tab] = catId;
     // New category must always open at the top — see the ref comment above.
     // animated:false since this should read as "already there", not a
     // visible scroll animation every time you switch categories.
@@ -415,15 +468,15 @@ export default function BrowseScreen({ route, navigation }) {
   // yanking the list back to that row while you were trying to scroll
   // through it yourself.
   // Also skipped on the very first pass for the same reason as the sidebar
-  // scroll above — see hasLeftLiveRef's comment. On a cold launch this was
-  // firing the moment the auto-resumed channel's category loaded, before
-  // the user had ever scrolled the list themselves, leaving the very top
-  // row rendered mid-scroll/partially cut off instead of sitting fully in
-  // view like a freshly opened list should.
+  // scroll above — see wasReturnVisitRef's comment. On a cold launch this
+  // was firing the moment the auto-resumed channel's category loaded,
+  // before the user had ever scrolled the list themselves, leaving the very
+  // top row rendered mid-scroll/partially cut off instead of sitting fully
+  // in view like a freshly opened list should.
   const scrolledThisVisitRef = useRef(false);
   useEffect(() => {
     if (!isFocused) { scrolledThisVisitRef.current = false; return; }
-    if (IS_TV || tab !== 'live' || !liveItem || activeCat !== liveItem.catId || scrolledThisVisitRef.current || !hasLeftLiveRef.current) return;
+    if (IS_TV || tab !== 'live' || !liveItem || activeCat !== liveItem.catId || scrolledThisVisitRef.current || !wasReturnVisitRef.current) return;
     const idx = items.findIndex((it) => Store.idOf(it) === Store.idOf(liveItem));
     if (idx >= 0) {
       liveListRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.3 });
