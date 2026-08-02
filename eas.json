@@ -20,6 +20,10 @@
       "autoIncrement": true,
       "channel": "production",
       "android": { "buildType": "app-bundle" }
+    },
+    "production-tv": {
+      "extends": "production",
+      "env": { "EXPO_TV": "1" }
     }
   },
   "submit": {
