@@ -226,13 +226,24 @@ export default function HubScreen({ navigation }) {
   // empty/error data — Browse's list rendering then choked on the shape and
   // crashed the whole app. Now it's caught here and routed back to Playlists
   // with a proper message, before anything tries to render.
+  //
+  // loadPlInfo() is deliberately run ALONE first, not bundled into the
+  // Promise.all below. refreshPlaylist() fires 3 concurrent category-list
+  // requests at the panel; running the account-info request (which is what
+  // active_cons/max_connections come from) at the exact same moment made
+  // some panels return an incomplete response for it — max_connections came
+  // back fine but active_cons came back empty, which read as the connection
+  // count being wrongly stuck at 0 after every refresh even though nothing
+  // about the actual account had changed. refresh() (DPX's own device-trial
+  // check) hits a completely different server, so it's harmless to keep
+  // alongside refreshPlaylist().
   async function onRefresh() {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      const [, isExpired] = await Promise.all([
+      const isExpired = await loadPlInfo();
+      await Promise.all([
         refreshPlaylist().catch(() => {}),
-        loadPlInfo(),
         refresh().catch(() => {}),
       ]);
       if (isExpired) { setExpiredPop(true); return; }
