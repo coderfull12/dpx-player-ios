@@ -17,16 +17,27 @@ const { withXcodeProject } = require('expo/config-plugins');
  * segment from TVVLCKit's binary right after it's embedded into the app
  * bundle, using Apple's own `bitcode_strip` tool.
  *
- * CONFIRMED BUG (first attempt): appending the phase to the end of the
- * target's build phases array is NOT enough to guarantee it runs after
- * "Embed Frameworks" — modern Xcode's build system schedules script phases
- * with no declared inputs/outputs based on its own dependency analysis, not
- * array position, and reordered this one to run too early (the framework
- * genuinely wasn't there yet: "TVVLCKit binary not found", confirmed in a
- * real build log). Declaring the framework path as `inputPaths` is the
- * standard, Apple-sanctioned fix — it gives Xcode's dependency graph an
- * explicit reason to run this only once that file exists, which "Embed
- * Frameworks" is what actually produces.
+ * CONFIRMED BUG (attempt 1): appending the phase to the end of the target's
+ * build phases array is NOT enough to guarantee it runs after "Embed
+ * Frameworks" — modern Xcode's build system schedules script phases with no
+ * declared inputs/outputs based on its own dependency analysis, not array
+ * position, and reordered this one to run too early (the framework genuinely
+ * wasn't there yet: "TVVLCKit binary not found", confirmed in a real build
+ * log).
+ *
+ * CONFIRMED BUG (attempt 2): tried fixing that by declaring `inputPaths` —
+ * the standard fix for this exact class of problem — but the `xcode` npm
+ * package's build-phase writer doesn't serialize that array correctly, and
+ * CocoaPods' Ruby-side project parser then rejected the whole .pbxproj as
+ * malformed ("Array missing ',' in between objects"), confirmed in a real
+ * build log. Root cause appears to be in the `xcode` package itself, not
+ * fixable by changing what we pass it.
+ *
+ * Fix: `alwaysOutOfDate = 1` on the raw build-phase object — the pbxproj
+ * equivalent of unchecking "Based on dependency analysis" in Xcode's own
+ * Build Phases UI. This is the OTHER Apple-supported way to force a script
+ * phase to always run in its declared position rather than being reordered,
+ * and needs no array field at all, sidestepping the writer bug entirely.
  *
  * Scoped to tvOS only via EXPO_TV, same signal `@react-native-tvos/config-tv`
  * itself uses — on a phone build this framework is never embedded at all
@@ -40,10 +51,8 @@ function withStripTVVLCKitBitcode(config) {
   return withXcodeProject(config, (config) => {
     const proj = config.modResults;
     const target = proj.getFirstTarget().uuid;
-    const frameworkPath = '$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/TVVLCKit.framework/TVVLCKit';
-    proj.addBuildPhase([], 'PBXShellScriptBuildPhase', 'Strip TVVLCKit Bitcode', target, {
+    const { buildPhase } = proj.addBuildPhase([], 'PBXShellScriptBuildPhase', 'Strip TVVLCKit Bitcode', target, {
       shellPath: '/bin/sh',
-      inputPaths: [frameworkPath],
       shellScript:
         'FRAMEWORK="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/TVVLCKit.framework/TVVLCKit"\n' +
         'if [ -f "$FRAMEWORK" ]; then\n' +
@@ -53,6 +62,10 @@ function withStripTVVLCKitBitcode(config) {
         '  echo "TVVLCKit binary not found at $FRAMEWORK — nothing to strip"\n' +
         'fi\n',
     });
+    // Force this to run in its declared array position (after Embed
+    // Frameworks) instead of being reordered by dependency-analysis
+    // scheduling — see the bug notes above.
+    buildPhase.alwaysOutOfDate = 1;
     return config;
   });
 }
