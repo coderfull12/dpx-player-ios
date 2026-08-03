@@ -15,10 +15,18 @@ const { withXcodeProject } = require('expo/config-plugins');
  *
  * This adds an Xcode "Run Script" build phase that strips the bitcode
  * segment from TVVLCKit's binary right after it's embedded into the app
- * bundle, using Apple's own `bitcode_strip` tool. Added at the END of the
- * target's build phases, which places it after "Embed Frameworks" runs (the
- * only phase that actually puts the framework where this script looks for
- * it) — Xcode always runs the phases in that array order.
+ * bundle, using Apple's own `bitcode_strip` tool.
+ *
+ * CONFIRMED BUG (first attempt): appending the phase to the end of the
+ * target's build phases array is NOT enough to guarantee it runs after
+ * "Embed Frameworks" — modern Xcode's build system schedules script phases
+ * with no declared inputs/outputs based on its own dependency analysis, not
+ * array position, and reordered this one to run too early (the framework
+ * genuinely wasn't there yet: "TVVLCKit binary not found", confirmed in a
+ * real build log). Declaring the framework path as `inputPaths` is the
+ * standard, Apple-sanctioned fix — it gives Xcode's dependency graph an
+ * explicit reason to run this only once that file exists, which "Embed
+ * Frameworks" is what actually produces.
  *
  * Scoped to tvOS only via EXPO_TV, same signal `@react-native-tvos/config-tv`
  * itself uses — on a phone build this framework is never embedded at all
@@ -32,8 +40,10 @@ function withStripTVVLCKitBitcode(config) {
   return withXcodeProject(config, (config) => {
     const proj = config.modResults;
     const target = proj.getFirstTarget().uuid;
+    const frameworkPath = '$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/TVVLCKit.framework/TVVLCKit';
     proj.addBuildPhase([], 'PBXShellScriptBuildPhase', 'Strip TVVLCKit Bitcode', target, {
       shellPath: '/bin/sh',
+      inputPaths: [frameworkPath],
       shellScript:
         'FRAMEWORK="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/TVVLCKit.framework/TVVLCKit"\n' +
         'if [ -f "$FRAMEWORK" ]; then\n' +
