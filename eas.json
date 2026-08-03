@@ -23,7 +23,8 @@
     },
     "production-tv": {
       "extends": "production",
-      "env": { "EXPO_TV": "1" }
+      "env": { "EXPO_TV": "1" },
+      "credentialsSource": "local"
     }
   },
   "submit": {

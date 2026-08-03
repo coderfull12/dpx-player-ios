@@ -19,7 +19,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.dpxplayer.ios",
-      "buildNumber": "8",
+      "buildNumber": "10",
       "infoPlist": {
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": true
@@ -81,7 +81,21 @@
         }
       ],
       "expo-secure-store",
-      "@react-native-tvos/config-tv"
+      [
+        "@react-native-tvos/config-tv",
+        {
+          "appleTVImages": {
+            "icon": "./assets/tvos/icon-large.png",
+            "iconSmall": "./assets/tvos/icon-small.png",
+            "iconSmall2x": "./assets/tvos/icon-small-2x.png",
+            "topShelf": "./assets/tvos/top-shelf.png",
+            "topShelf2x": "./assets/tvos/top-shelf-2x.png",
+            "topShelfWide": "./assets/tvos/top-shelf-wide.png",
+            "topShelfWide2x": "./assets/tvos/top-shelf-wide-2x.png"
+          }
+        }
+      ],
+      "./plugins/withStripTVVLCKitBitcode"
     ],
     "extra": {
       "eas": {

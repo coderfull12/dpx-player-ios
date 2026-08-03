@@ -40,3 +40,5 @@ yarn-error.*
 /ios
 /android
 *.bak
+ios-tv-creds/
+credentials.json
