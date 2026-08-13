@@ -661,19 +661,34 @@ export default function BrowseScreen({ route, navigation }) {
             // every rendered row keeps its native views attached, so at
             // windowSize 5 the UI thread walks ~120 rows x ~7 views each on
             // every frame — which is what made scrolling lag even on a fast
-            // phone. Back to TRUE, with the flicker addressed properly by
-            // the batching props below instead.
+            // phone. Back to TRUE.
             removeClippedSubviews={true}
-            windowSize={5}
+            // EVERYTHING BELOW IS TUNED FOR A LIST OF PURE-TEXT ROWS, and is
+            // deliberately far more aggressive than the channel list next to
+            // it. The two lists look similar but cost wildly different
+            // amounts per row: ChannelRow renders an <Image> (network fetch +
+            // bitmap decode, and the thing that actually caused the
+            // 90MB -> 428MB memory crash), while CatChip renders no image at
+            // all — two <Text>s and two <View>s. Copying the channel list's
+            // conservative numbers here (which is what was here before) meant
+            // throttling a text list as if every row decoded a bitmap: at
+            // maxToRenderPerBatch 8 per 60ms it could only build ~133 rows a
+            // second, so a fast flick outran it and you watched it catch up.
+            //
+            // windowSize is in SCREENFULS, so 40 x ~14 visible rows is ~560
+            // rows kept built — i.e. for any realistic playlist every category
+            // is already built before you ever scroll to it, which is the goal
+            // here. It stays a window rather than "render literally all" on
+            // purpose: a monster playlist degrades gracefully instead of
+            // freezing the app on open. Nothing is fetched by any of this —
+            // the category names are all in memory already; this only controls
+            // how many on-screen boxes are built ahead of you.
+            windowSize={40}
+            // Small first paint so opening Live TV is instant; the rest fills
+            // in right behind it, off the critical path.
             initialNumToRender={14}
-            // The channel list next to this one has always had these and has
-            // always scrolled better; this list never did. They cap how much
-            // work one render pass does and space passes out over time, so
-            // rows arrive smoothly instead of in bursts big enough to drop a
-            // frame — which is what the "glitch" while scrolling actually
-            // was. Same values as the channel list, deliberately.
-            maxToRenderPerBatch={8}
-            updateCellsBatchingPeriod={60}
+            maxToRenderPerBatch={30}
+            updateCellsBatchingPeriod={30}
             // Was the one list on this screen without this — FlatList had to
             // measure every row's real layout before it could virtualize
             // correctly, which is slow on weak CPUs and is a big part of why

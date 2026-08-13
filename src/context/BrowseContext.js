@@ -31,6 +31,25 @@ const PREFETCH_SWEEP_MS = 60 * 60 * 1000; // re-walk hourly; loadCategory's
 
 const catsKey = (plId) => `dpx_cats_${plId}`;
 const streamsKey = (plId, tab, catId) => `dpx_streams_${plId}_${tab}_${catId}`;
+// Just the "Total: N" numbers — one small `{ "tab:catId": count }` object for
+// the WHOLE playlist, read in a single AsyncStorage call at open.
+//
+// Why this exists separately from the per-category stream caches: the counts
+// used to live only in `catCache`, an in-memory ref that starts empty on every
+// launch. The channel lists were on disk, but a count could only reappear once
+// the background sweep had re-read that category — so every cold start showed
+// categories with no total under them for a long time, even though nothing
+// actually needed fetching. Storing the numbers themselves means every total
+// is on screen immediately at startup, from one read instead of hundreds.
+const countsKey = (plId) => `dpx_counts_${plId}`;
+// How long a coalesced burst of count updates waits before triggering ONE
+// re-render. The sweep can warm dozens of categories in quick succession;
+// re-rendering Browse for each would be exactly the kind of JS-thread churn
+// that makes the category list stutter while scrolling.
+const COUNTS_RENDER_COALESCE_MS = 400;
+// Delay before flushing the counts map to disk, so a sweep does one write at
+// the end rather than one per category.
+const COUNTS_WRITE_DEBOUNCE_MS = 1500;
 
 async function readCache(key) {
   try {
@@ -50,13 +69,48 @@ export function BrowseProvider({ children }) {
   const [xtCats, setXtCats] = useState(null); // { live: [], movies: [], series: [] }
   const catCache = useRef({}); // `${tab}:${catId}` -> [items]  (per-category, lazy — Samsung-app style)
   const plIdRef = useRef(null); // current playlist id, for scoping the disk cache
-  // Bumped whenever the background prefetch below warms a category that
-  // wasn't in memory yet — categoryCount() itself reads a plain ref (cheap,
-  // no re-render on its own), so the sidebar needs SOME piece of state to
-  // change to know it should ask again and pick up the new count.
+  // Bumped whenever a category's count becomes known — categoryCount() reads
+  // plain refs (cheap, no re-render on its own), so the sidebar needs SOME
+  // piece of state to change to know it should ask again and pick up the new
+  // count. This MUST also be exposed on the context value below or it does
+  // nothing at all: for a long time it was set here but never read anywhere,
+  // so the provider re-rendered, produced an identical value object, and no
+  // consumer ever re-rendered — which is why totals appeared only sporadically,
+  // whenever something unrelated happened to re-render Browse.
   const [catsVersion, setCatsVersion] = useState(0);
   const prefetchRunningRef = useRef(false);
   const sweepTimerRef = useRef(null);
+  // `${tab}:${catId}` -> number. Survives restarts (see countsKey) and is what
+  // makes totals show up instantly on a cold start.
+  const countsRef = useRef({});
+  const countsWriteTimerRef = useRef(null);
+  const versionBumpTimerRef = useRef(null);
+
+  /** One re-render per burst, not one per category — see COUNTS_RENDER_COALESCE_MS. */
+  function bumpCatsVersion() {
+    if (versionBumpTimerRef.current) return;
+    versionBumpTimerRef.current = setTimeout(() => {
+      versionBumpTimerRef.current = null;
+      setCatsVersion((v) => v + 1);
+    }, COUNTS_RENDER_COALESCE_MS);
+  }
+
+  function scheduleCountsWrite() {
+    clearTimeout(countsWriteTimerRef.current);
+    countsWriteTimerRef.current = setTimeout(() => {
+      const plId = plIdRef.current;
+      if (plId != null) writeCache(countsKey(plId), countsRef.current);
+    }, COUNTS_WRITE_DEBOUNCE_MS);
+  }
+
+  /** Record a category's item count, persist it, and schedule a re-render. */
+  function noteCount(tab, catId, n) {
+    const key = `${tab}:${catId}`;
+    if (countsRef.current[key] === n) return; // nothing changed — no write, no render
+    countsRef.current[key] = n;
+    scheduleCountsWrite();
+    bumpCatsVersion();
+  }
 
   async function openPlaylist(pl, url) {
     const xt = Xtream.parseUrl(url);
@@ -64,6 +118,15 @@ export function BrowseProvider({ children }) {
     Xtream.init(xt.base, xt.username, xt.password);
     plIdRef.current = pl.id;
     catCache.current = {};
+    // Counts belong to THIS playlist — clear before loading so a previous
+    // playlist's totals can never show under another one's categories.
+    countsRef.current = {};
+
+    // Every "Total: N" in one read, before anything renders. Without this the
+    // sidebar starts blank on every launch and only fills in as the background
+    // sweep re-reads categories one at a time.
+    const savedCounts = await readCache(countsKey(pl.id));
+    if (savedCounts && typeof savedCounts === 'object') countsRef.current = savedCounts;
 
     // Reopening the SAME playlist within the cache window skips the network
     // entirely — no categories request, nothing. This is what actually fixes
@@ -127,14 +190,18 @@ export function BrowseProvider({ children }) {
           const { tab, catId } = jobs[next++];
           const key = `${tab}:${catId}`;
           if (catCache.current[key]) continue; // already warm this session
+          let fromNetwork = false;
           try {
-            await loadCategory(tab, catId); // disk-first, network fallback — same as opening it by hand
-            setCatsVersion((v) => v + 1);
+            // disk-first, network fallback — same as opening it by hand.
+            // loadCategoryInternal records the count itself.
+            ({ fromNetwork } = await loadCategoryInternal(tab, catId));
           } catch (e) { /* one category failing shouldn't stop the sweep — retried next hour */ }
-          // Only the categories that actually hit the network need pacing —
-          // a disk-cache hit already returned near-instantly above, so this
-          // delay doesn't slow down warming everything that's already local.
-          await new Promise((r) => setTimeout(r, PREFETCH_DELAY_MS));
+          // Pace NETWORK fetches only. This delay used to run unconditionally,
+          // despite a comment claiming it skipped disk hits — so re-warming a
+          // fully-cached playlist from disk still cost 350ms per category
+          // (~52s for 300 categories at concurrency 2) to read data that was
+          // already local and takes under a second in total.
+          if (fromNetwork) await new Promise((r) => setTimeout(r, PREFETCH_DELAY_MS));
         }
       }
       await Promise.all(Array.from({ length: PREFETCH_CONCURRENCY }, worker));
@@ -143,7 +210,11 @@ export function BrowseProvider({ children }) {
     }
   }
 
-  useEffect(() => () => clearInterval(sweepTimerRef.current), []);
+  useEffect(() => () => {
+    clearInterval(sweepTimerRef.current);
+    clearTimeout(countsWriteTimerRef.current);
+    clearTimeout(versionBumpTimerRef.current);
+  }, []);
 
   /**
    * Streams of ONE category, fetched on demand and cached — this is why the
@@ -151,15 +222,25 @@ export function BrowseProvider({ children }) {
    * Falls back to the on-disk 12h cache before ever touching the network, so
    * a channel list you already opened today survives an app restart too.
    */
-  async function loadCategory(tab, catId) {
+  /**
+   * The real implementation. Also reports HOW the items were obtained, which
+   * the background sweep needs: pacing exists to avoid hammering the panel,
+   * so it should apply to network fetches only. A disk hit costs the panel
+   * nothing and must not be throttled.
+   */
+  async function loadCategoryInternal(tab, catId) {
     const key = `${tab}:${catId}`;
-    if (catCache.current[key]) return catCache.current[key];
+    if (catCache.current[key]) return { items: catCache.current[key], fromNetwork: false };
 
     const plId = plIdRef.current;
     const diskKey = plId != null ? streamsKey(plId, tab, catId) : null;
     if (diskKey) {
       const cached = await readCache(diskKey);
-      if (cached) { catCache.current[key] = cached; return cached; }
+      if (cached) {
+        catCache.current[key] = cached;
+        noteCount(tab, catId, cached.length);
+        return { items: cached, fromNetwork: false };
+      }
     }
 
     const raw = await Xtream.getStreams(tab, catId);
@@ -168,6 +249,7 @@ export function BrowseProvider({ children }) {
     // treated as "no items".
     const items = (Array.isArray(raw) ? raw : []).map((s) => Xtream.normalize(s, tab));
     catCache.current[key] = items;
+    noteCount(tab, catId, items.length);
     // AWAITED on purpose: this used to be fire-and-forget, so the channel
     // list rendered (and the app was free to be backgrounded/killed) before
     // the AsyncStorage write had actually landed on disk — a category
@@ -175,6 +257,11 @@ export function BrowseProvider({ children }) {
     // and look "never cached" on the next launch, defeating the whole point
     // of the 12h cache. Waiting here closes that race.
     if (diskKey) await writeCache(diskKey, items);
+    return { items, fromNetwork: true };
+  }
+
+  async function loadCategory(tab, catId) {
+    const { items } = await loadCategoryInternal(tab, catId);
     return items;
   }
 
@@ -218,8 +305,14 @@ export function BrowseProvider({ children }) {
 
   /** Count for a category if it's already cached (sidebar "Total: N"), else null. */
   function categoryCount(tab, catId) {
-    const c = catCache.current[`${tab}:${catId}`];
-    return c ? c.length : null;
+    const key = `${tab}:${catId}`;
+    // Loaded this session wins — it's the freshest.
+    const c = catCache.current[key];
+    if (c) return c.length;
+    // Otherwise the number persisted from a previous run, so a cold start
+    // shows every total immediately instead of a wall of blank categories.
+    const n = countsRef.current[key];
+    return typeof n === 'number' ? n : null;
   }
 
   /**
@@ -293,9 +386,16 @@ export function BrowseProvider({ children }) {
 
   // Still a new object when real state changes — consumers SHOULD re-render
   // then. It just no longer changes on every unrelated provider render.
+  //
+  // catsVersion IS included deliberately: categoryCount() reads refs, so a
+  // newly-known total is invisible to React until something forces a re-render.
+  // Leaving it out (as it was) meant setCatsVersion produced an identical value
+  // object and no consumer ever updated. It's coalesced (see bumpCatsVersion)
+  // so a sweep warming many categories causes one re-render per burst, not one
+  // per category.
   const value = useMemo(
-    () => ({ plName, xtCats, ...actions }),
-    [plName, xtCats, actions]
+    () => ({ plName, xtCats, catsVersion, ...actions }),
+    [plName, xtCats, catsVersion, actions]
   );
 
   return (
