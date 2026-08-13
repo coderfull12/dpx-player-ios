@@ -145,12 +145,9 @@ export default function MovieDetailScreen({ route, navigation }) {
               {durationMin ? <Text style={styles.metaChip}>{durationMin} {t('min')}</Text> : null}
             </View>
 
-            {director ? <Text style={styles.crew}><Text style={styles.crewLabel}>{t('director')}: </Text>{director}</Text> : null}
-            {cast ? <Text style={styles.crew}><Text style={styles.crewLabel}>{t('cast')}: </Text>{cast}</Text> : null}
-            {meta.rating ? <Stars rating={meta.rating} /> : null}
-
-            {plot ? <Text style={styles.plot}>{plot}</Text> : null}
-
+            {/* Actions come right after the meta chips — before cast/plot — so
+                Play is on-screen immediately on a short landscape phone
+                instead of buried below a paragraph of description text. */}
             <View style={styles.actions}>
               <TVFocusable style={styles.playBtn} onPress={play} hasTVPreferredFocus>
                 <Text style={styles.playBtnText}>▶  {hasResume ? t('resume') : t('playNow')}</Text>
@@ -164,6 +161,12 @@ export default function MovieDetailScreen({ route, navigation }) {
                 <Text style={styles.favBtnText}>{isFav ? '★' : '☆'}  {isFav ? t('unfavorite') : t('favorite')}</Text>
               </TVFocusable>
             </View>
+
+            {director ? <Text style={styles.crew}><Text style={styles.crewLabel}>{t('director')}: </Text>{director}</Text> : null}
+            {cast ? <Text style={styles.crew}><Text style={styles.crewLabel}>{t('cast')}: </Text>{cast}</Text> : null}
+            {meta.rating ? <Stars rating={meta.rating} /> : null}
+
+            {plot ? <Text style={styles.plot}>{plot}</Text> : null}
           </View>
         </View>
         </View>
@@ -211,7 +214,7 @@ const styles = StyleSheet.create({
   ratingNum: { color: COLORS.text2, fontSize: 13, fontWeight: '700', marginLeft: 8 },
   plot: { color: COLORS.text2, fontSize: IS_TV ? 15 : 13.5, lineHeight: IS_TV ? 22 : 20, marginTop: 12 },
 
-  actions: { flexDirection: 'row', gap: 12, marginTop: 20 },
+  actions: { flexDirection: 'row', gap: 12, marginTop: 14, flexWrap: 'wrap' },
   playBtn: { backgroundColor: COLORS.gold, borderRadius: 12, paddingVertical: IS_TV ? 15 : 13, paddingHorizontal: IS_TV ? 30 : 26 },
   playBtnText: { color: '#201500', fontWeight: '900', fontSize: IS_TV ? 15 : 14 },
   // Ghost style like Favorite, but a neutral border (not gold) so it reads as

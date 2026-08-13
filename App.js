@@ -27,6 +27,7 @@ import SeriesDetailScreen from './src/screens/SeriesDetailScreen';
 import MovieDetailScreen from './src/screens/MovieDetailScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
 import PlayerScreen from './src/screens/PlayerScreen';
+import RecordingsScreen from './src/screens/RecordingsScreen';
 
 const Stack = createNativeStackNavigator();
 
@@ -61,6 +62,7 @@ function AppStack() {
       <Stack.Screen name="SeriesDetail" component={SeriesDetailScreen} />
       <Stack.Screen name="MovieDetail" component={MovieDetailScreen} />
       <Stack.Screen name="Settings" component={SettingsScreen} />
+      <Stack.Screen name="Recordings" component={RecordingsScreen} />
       <Stack.Screen name="Player" component={PlayerScreen} options={{ presentation: 'fullScreenModal' }} />
     </Stack.Navigator>
   );

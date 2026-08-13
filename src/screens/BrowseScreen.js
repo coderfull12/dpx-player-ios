@@ -23,8 +23,18 @@ const TABS = ['live', 'movies', 'series'];
 // match exactly what CatChip actually renders (paddingVertical is gone from
 // the style now that height is fixed, so this is the only place row size is
 // controlled) and what the sidebar FlatList's getItemLayout uses below.
-const CAT_CHIP_HEIGHT = 52;
+const CAT_CHIP_HEIGHT = 40;
 const CAT_CHIP_GAP = 5;
+// Fixed channel-row height — must match styles.row's height exactly and
+// what the channel list FlatList's getItemLayout below uses (same reasoning
+// as CAT_CHIP_HEIGHT above: one constant instead of two numbers that can
+// silently drift apart).
+const CHANNEL_ROW_HEIGHT = 36;
+const CHANNEL_ROW_GAP = 5;
+// Category chips and channel rows: COLORS.card (#13253c) at 40% opacity
+// instead of a solid fill, so the ambient background's grid and starfield
+// read through them. One constant because both lists must stay in step.
+const LIST_TILE_BG = 'rgba(19,37,60,0.4)';
 
 // Breathing room left above a row that gets scrolled into view, so it can
 // never land flush against (and get visually clipped by) the list's top
@@ -83,10 +93,19 @@ const CatChip = React.memo(function CatChip({ cat, locked, isFavs, isRecent, act
           never (this section has no count concept) must NOT change row
           height, since that's exactly what breaks getItemLayout and causes
           a visible jump under the user's focus mid-scroll. Invisible instead
-          of unmounted reserves the same space either way. */}
-      <Text style={[styles.catTotal, active && styles.catTextActive, count == null && styles.catTotalHidden]} numberOfLines={1}>
-        {count != null ? `${totalLabel}: ${count}` : ' '}
-      </Text>
+          of unmounted reserves the same space either way.
+          The height lives on this wrapping View, NOT on the Text itself —
+          an explicit height on a <Text> isn't reliably respected on Android
+          (it can still size itself off the actual glyph content, a lone
+          space measuring differently than real text like "Total: 23"),
+          which is exactly why rows without a count yet still looked pinned
+          toward the top after only the Text was given a fixed height. A
+          View's height is unambiguous regardless of what's inside it. */}
+      <View style={styles.catTotalBox}>
+        <Text style={[styles.catTotal, active && styles.catTextActive, count == null && styles.catTotalHidden]} numberOfLines={1}>
+          {count != null ? `${totalLabel}: ${count}` : ' '}
+        </Text>
+      </View>
     </TVFocusable>
   );
 });
@@ -458,6 +477,18 @@ export default function BrowseScreen({ route, navigation }) {
     return list;
   }, [searchItems, activeCat, catItems, favItems, recentItems, unlocked]);
 
+  // Whether the currently-playing channel is actually IN this list — NOT
+  // just whether something is playing at all. The channel row below used to
+  // check the latter, which meant: once you'd started watching anything,
+  // switching to a DIFFERENT category (where none of these rows match what's
+  // playing) left every row's autoFocus false — nothing claimed preferred
+  // focus, so a D-pad press from the category sidebar fell back to Android's
+  // spatial nearest-neighbor guess instead of landing on row 0.
+  const liveItemInThisList = useMemo(
+    () => !!(liveItem && items.some((it) => Store.idOf(it) === Store.idOf(liveItem))),
+    [liveItem, items]
+  );
+
   // Phone has no D-pad focus ring to restore, but it does need the channel
   // LIST scrolled to the playing channel's row once its category is back —
   // otherwise the category is right but the row itself could be off-screen,
@@ -519,8 +550,19 @@ export default function BrowseScreen({ route, navigation }) {
   const [miniSuspended, setMiniSuspended] = useState(false);
   useEffect(() => { if (isFocused) setMiniSuspended(false); }, [isFocused]);
 
+  // Was `if (IS_VLC) setMiniSuspended(true)` — reasoned as an iOS-only fix
+  // (VLC's separate-connection-per-view problem), but the mini and fullscreen
+  // <VideoView>s BOTH attach to the SAME shared player's video output on
+  // Android too, and that attachment is exclusive — whichever view claims
+  // the surface last wins, and the other is left showing nothing (a stuck
+  // solid-color frame, not a transient glitch) until the loser unmounts.
+  // React Navigation keeps Browse mounted underneath during the transition,
+  // so without suspending the mini immediately BOTH views were racing for
+  // the same surface on every "expand to fullscreen" — needs the same
+  // immediate (same-commit, not waiting on isFocused) suspend on both
+  // platforms, just for different underlying reasons.
   function goFullscreen() {
-    if (IS_VLC) setMiniSuspended(true);
+    setMiniSuspended(true);
     navigation.navigate('LivePlayer');
   }
 
@@ -611,9 +653,27 @@ export default function BrowseScreen({ route, navigation }) {
             // process outright. windowSize + this together is what actually
             // bounds memory to "a few screens' worth of rows", not just this
             // comment's original claim of shrinking the pre-render window.
+            //
+            // This was briefly set to FALSE to stop a scroll flicker (rows
+            // being detached/reattached at the viewport edge showed the
+            // ambient background through the now-translucent chips). That
+            // fixed the flicker but cost more than it saved: with it off,
+            // every rendered row keeps its native views attached, so at
+            // windowSize 5 the UI thread walks ~120 rows x ~7 views each on
+            // every frame — which is what made scrolling lag even on a fast
+            // phone. Back to TRUE, with the flicker addressed properly by
+            // the batching props below instead.
             removeClippedSubviews={true}
             windowSize={5}
             initialNumToRender={14}
+            // The channel list next to this one has always had these and has
+            // always scrolled better; this list never did. They cap how much
+            // work one render pass does and space passes out over time, so
+            // rows arrive smoothly instead of in bursts big enough to drop a
+            // frame — which is what the "glitch" while scrolling actually
+            // was. Same values as the channel list, deliberately.
+            maxToRenderPerBatch={8}
+            updateCellsBatchingPeriod={60}
             // Was the one list on this screen without this — FlatList had to
             // measure every row's real layout before it could virtualize
             // correctly, which is slow on weak CPUs and is a big part of why
@@ -674,8 +734,8 @@ export default function BrowseScreen({ route, navigation }) {
               initialNumToRender={14}
               maxToRenderPerBatch={8}
               updateCellsBatchingPeriod={60}
-              contentContainerStyle={{ padding: 7, gap: 5 }}
-              getItemLayout={(_, index) => ({ length: 44, offset: (44 + 5) * index, index })}
+              contentContainerStyle={{ padding: 7, gap: CHANNEL_ROW_GAP }}
+              getItemLayout={(_, index) => ({ length: CHANNEL_ROW_HEIGHT, offset: (CHANNEL_ROW_HEIGHT + CHANNEL_ROW_GAP) * index, index })}
               renderItem={({ item, index }) => {
                 const active = liveItem && Store.idOf(liveItem) === Store.idOf(item);
                 return (
@@ -687,9 +747,11 @@ export default function BrowseScreen({ route, navigation }) {
                     onLongPress={onItemLongPress}
                     // The ACTIVE (currently playing) channel gets preferred
                     // focus, not always index 0 — same reasoning as the
-                    // category chips above. Falls back to index 0 only when
-                    // nothing is playing yet (fresh open, nothing active).
-                    autoFocus={active || (!liveItem && index === 0)}
+                    // category chips above. Falls back to index 0 whenever
+                    // the playing channel isn't in THIS list — either
+                    // nothing's playing yet, or you're viewing a different
+                    // category than what's currently on.
+                    autoFocus={active || (!liveItemInThisList && index === 0)}
                     innerRef={IS_TV && active ? activeChanCb : undefined}
                     nextFocusLeft={catFocusHandle}
                     nextFocusUp={index === 0 ? tabFocusHandle : undefined}
@@ -755,6 +817,7 @@ export default function BrowseScreen({ route, navigation }) {
             onLiveError={reportLiveError}
             onLiveLoaded={reportLiveLoaded}
             focused={isFocused && !miniSuspended}
+            miniSuspended={miniSuspended}
             onExpand={expandToFullscreen}
             onCatchup={() => setCatchupFor(liveItem)}
             isFav={liveItem ? favIds.has(Store.idOf(liveItem)) : false}
@@ -985,7 +1048,7 @@ const cuStyles = StyleSheet.create({
 });
 
 /** Live-preview panel bound to the shared player + TV guide, docked on the right. */
-function MiniPlayerPanel({ item, player, liveUri, liveHeaders, livePlaying, onLiveError, onLiveLoaded, focused, onExpand, onCatchup, isFav, onToggleFav, t }) {
+function MiniPlayerPanel({ item, player, liveUri, liveHeaders, livePlaying, onLiveError, onLiveLoaded, focused, miniSuspended, onExpand, onCatchup, isFav, onToggleFav, t }) {
   const [guide, setGuide] = useState(null);
 
   useEffect(() => {
@@ -1022,10 +1085,19 @@ function MiniPlayerPanel({ item, player, liveUri, liveHeaders, livePlaying, onLi
   return (
     <View style={miniStyles.panel}>
       <TVFocusable activeOpacity={0.85} style={miniStyles.videoBox} onPress={onExpand} disabled={!item}>
-        {item && (!IS_VLC || focused) ? (
+        {item && !miniSuspended && (!IS_VLC || focused) ? (
           // key flips when the screen refocuses (returning from fullscreen) so the
           // VideoView re-attaches the shared player's surface — otherwise the mini
           // view stays black while audio keeps playing.
+          //
+          // !miniSuspended applies on BOTH platforms — see goFullscreen()'s
+          // comment: Android's mini and fullscreen <VideoView>s share ONE
+          // player, and attaching that player's video output to a surface is
+          // exclusive, so leaving the mini mounted during the transition let
+          // it win the race and left fullscreen showing a stuck blank frame.
+          // This used to be `!IS_VLC || focused` alone, which on Android
+          // reduces to always-true (`!IS_VLC` short-circuits it) — the
+          // suspended check was silently never applied there at all.
           //
           // iOS/VLC additionally UNMOUNTS the mini player entirely while this
           // screen isn't focused (`!IS_VLC || focused`): unlike Android's
@@ -1192,13 +1264,21 @@ const styles = StyleSheet.create({
   // the live channel list already used). A row that resizes the instant its
   // background-prefetched count arrives also visibly jumped under your
   // thumb/focus while scrolling — reserving the space fixes that too.
-  catChip: { height: CAT_CHIP_HEIGHT, justifyContent: 'center', backgroundColor: COLORS.card, borderRadius: 9, borderWidth: 1, borderColor: COLORS.border, paddingHorizontal: 10 },
+  catChip: { height: CAT_CHIP_HEIGHT, justifyContent: 'center', backgroundColor: LIST_TILE_BG, borderRadius: 9, borderWidth: 1, borderColor: COLORS.border, paddingHorizontal: 10 },
   catChipActive: { backgroundColor: COLORS.gold, borderColor: 'transparent' },
   catChipLocked: { borderColor: 'rgba(240,82,75,.25)' },
   catNameRow: { flexDirection: 'row', alignItems: 'center' },
   catNameIcon: { marginRight: 4 },
   catName: { flexShrink: 1, color: COLORS.text, fontSize: 12, fontWeight: '700' },
-  catTotal: { color: COLORS.muted, fontSize: 10, marginTop: 2, fontWeight: '600' },
+  // The fixed height lives on catTotalBox (a plain View), not on this Text —
+  // see the comment in CatChip's JSX for why an explicit height on the Text
+  // itself wasn't reliably enough: a lone space (the invisible placeholder
+  // shown while a category's count hasn't loaded) can still measure
+  // differently than real text like "Total: 23" regardless of a height style
+  // on the Text, so rows with a real total centered fine while rows on the
+  // placeholder stayed pinned toward the top.
+  catTotalBox: { height: 13, marginTop: 2, justifyContent: 'center' },
+  catTotal: { color: COLORS.muted, fontSize: 10, lineHeight: 13, fontWeight: '600' },
   catTotalHidden: { opacity: 0 },
   catTextActive: { color: '#201500' },
 
@@ -1206,15 +1286,15 @@ const styles = StyleSheet.create({
   contentLive: { flex: 1.2, borderRightWidth: 1, borderRightColor: COLORS.border }, // Live TV: categories:channels:mini-player ≈ 20:30:50
   contentLoading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   row: {
-    flexDirection: 'row', alignItems: 'center', gap: 9, backgroundColor: COLORS.card, borderRadius: 8,
-    borderWidth: 1, borderColor: COLORS.border, paddingVertical: 6, paddingHorizontal: 9, height: 44,
+    flexDirection: 'row', alignItems: 'center', gap: 9, backgroundColor: LIST_TILE_BG, borderRadius: 8,
+    borderWidth: 1, borderColor: COLORS.border, paddingHorizontal: 9, height: CHANNEL_ROW_HEIGHT,
   },
   rowActive: { backgroundColor: COLORS.gold, borderColor: 'transparent' },
   // A solid white tile made transparent-white logo artwork (the vast
   // majority of channel logos) invisible against it. A neutral translucent
   // slate tile sits between black and white, so both light and dark logos
   // stay visible instead of only colored ones.
-  logo: { width: 28, height: 28, borderRadius: 6, backgroundColor: 'rgba(230,235,245,0.12)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)', padding: 2 },
+  logo: { width: 24, height: 24, borderRadius: 6, backgroundColor: 'rgba(230,235,245,0.12)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)', padding: 2 },
   logoPh: { alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,.06)' },
   rowName: { color: COLORS.text, fontSize: 12.5, fontWeight: '600', flex: 1 },
   playingBadge: {

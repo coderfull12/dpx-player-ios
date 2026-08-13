@@ -19,7 +19,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.dpxplayer.ios",
-      "buildNumber": "11",
+      "buildNumber": "14",
       "infoPlist": {
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": true
@@ -36,7 +36,7 @@
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "versionCode": 15
+      "versionCode": 20
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -66,12 +66,6 @@
         }
       ],
       [
-        "./plugins/withAndroidTVSupport",
-        {
-          "bannerPath": "./assets/banner.png"
-        }
-      ],
-      [
         "expo-splash-screen",
         {
           "image": "./assets/splash-icon.png",
@@ -95,7 +89,14 @@
           }
         }
       ],
-      "./plugins/withStripTVVLCKitBitcode"
+      [
+        "./plugins/withAndroidTVSupport",
+        {
+          "bannerPath": "./assets/banner.png"
+        }
+      ],
+      "./plugins/withStripTVVLCKitBitcode",
+      "expo-sharing"
     ],
     "extra": {
       "eas": {

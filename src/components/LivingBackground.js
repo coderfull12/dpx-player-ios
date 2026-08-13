@@ -31,44 +31,59 @@ import Svg, { Defs, Pattern, Rect, Line, Circle, RadialGradient, Stop, Ellipse }
  * containing react-native-svg to a hardware texture layer also makes it render
  * blank on Android. That was tried, and cost the entire background.
  *
- * `dim` knocks it back to 55% on Browse, matching `.browse-bg`.
+ * `dim` knocks the texture back on Browse, matching `.browse-bg { opacity:.55 }`.
+ *
+ * HOW `dim` IS APPLIED, AND WHY IT MATTERS: by multiplying each decorative
+ * layer's own alpha by DIM_FACTOR — NOT by putting `opacity: 0.55` on the
+ * wrapping View. A View with opacity < 1 that has children forces Android to
+ * render that whole subtree into an offscreen buffer (saveLayer) and then
+ * composite it. Doing that to a full-screen SVG, underneath a list whose rows
+ * are themselves translucent, made scrolling on Browse noticeably laggy even
+ * on a fast phone — while Hub (which renders this same component WITHOUT
+ * `dim`) stayed smooth. Baking the factor into the colours produces the same
+ * picture with no extra compositing layer at all. The base fill deliberately
+ * stays fully opaque: it's the backdrop, not part of the texture being
+ * knocked back.
  */
+const DIM_FACTOR = 0.55;
+
 function LivingBackground({ dim }) {
   const { width, height } = useWindowDimensions();
+  const k = dim ? DIM_FACTOR : 1;
 
   return (
-    <View style={[styles.base, dim ? styles.dimmed : null]} pointerEvents="none">
+    <View style={styles.base} pointerEvents="none">
       <Svg width={width} height={height} style={StyleSheet.absoluteFill}>
         <Defs>
           <Pattern id="grid" width="64" height="64" patternUnits="userSpaceOnUse">
-            <Line x1="0" y1="0" x2="64" y2="0" stroke="rgba(255,192,31,0.09)" strokeWidth="1" />
-            <Line x1="0" y1="0" x2="0" y2="64" stroke="rgba(255,192,31,0.09)" strokeWidth="1" />
+            <Line x1="0" y1="0" x2="64" y2="0" stroke={`rgba(255,192,31,${0.09 * k})`} strokeWidth="1" />
+            <Line x1="0" y1="0" x2="0" y2="64" stroke={`rgba(255,192,31,${0.09 * k})`} strokeWidth="1" />
           </Pattern>
           <Pattern id="starsNear" width="180" height="180" patternUnits="userSpaceOnUse">
-            <Circle cx="34" cy="52" r="0.9" fill="rgba(255,255,255,0.9)" />
+            <Circle cx="34" cy="52" r="0.9" fill={`rgba(255,255,255,${0.9 * k})`} />
           </Pattern>
           <Pattern id="starsFar" width="260" height="260" patternUnits="userSpaceOnUse">
-            <Circle cx="158" cy="196" r="0.8" fill="rgba(255,255,255,0.55)" />
+            <Circle cx="158" cy="196" r="0.8" fill={`rgba(255,255,255,${0.55 * k})`} />
           </Pattern>
 
           <RadialGradient id="tintBlue" cx="50%" cy="50%" r="50%">
-            <Stop offset="0" stopColor="#2F80E0" stopOpacity="0.10" />
-            <Stop offset="0.6" stopColor="#2F80E0" stopOpacity="0.02" />
+            <Stop offset="0" stopColor="#2F80E0" stopOpacity={0.10 * k} />
+            <Stop offset="0.6" stopColor="#2F80E0" stopOpacity={0.02 * k} />
             <Stop offset="1" stopColor="#2F80E0" stopOpacity="0" />
           </RadialGradient>
           <RadialGradient id="tintGold" cx="50%" cy="50%" r="50%">
-            <Stop offset="0" stopColor="#FFC01F" stopOpacity="0.09" />
-            <Stop offset="0.6" stopColor="#FFC01F" stopOpacity="0.02" />
+            <Stop offset="0" stopColor="#FFC01F" stopOpacity={0.09 * k} />
+            <Stop offset="0.6" stopColor="#FFC01F" stopOpacity={0.02 * k} />
             <Stop offset="1" stopColor="#FFC01F" stopOpacity="0" />
           </RadialGradient>
           <RadialGradient id="auroraGold" cx="50%" cy="50%" r="50%">
-            <Stop offset="0" stopColor="#FFC01F" stopOpacity="0.18" />
-            <Stop offset="0.65" stopColor="#FFC01F" stopOpacity="0.04" />
+            <Stop offset="0" stopColor="#FFC01F" stopOpacity={0.18 * k} />
+            <Stop offset="0.65" stopColor="#FFC01F" stopOpacity={0.04 * k} />
             <Stop offset="1" stopColor="#FFC01F" stopOpacity="0" />
           </RadialGradient>
           <RadialGradient id="auroraBlue" cx="50%" cy="50%" r="50%">
-            <Stop offset="0" stopColor="#2F80E0" stopOpacity="0.15" />
-            <Stop offset="0.65" stopColor="#2F80E0" stopOpacity="0.03" />
+            <Stop offset="0" stopColor="#2F80E0" stopOpacity={0.15 * k} />
+            <Stop offset="0.65" stopColor="#2F80E0" stopOpacity={0.03 * k} />
             <Stop offset="1" stopColor="#2F80E0" stopOpacity="0" />
           </RadialGradient>
         </Defs>
@@ -95,9 +110,6 @@ function LivingBackground({ dim }) {
 
 const styles = StyleSheet.create({
   base: { ...StyleSheet.absoluteFillObject, backgroundColor: '#060a12' },
-  // Windows `.browse-bg { opacity: .55 }` — Browse knocks the texture back so
-  // three columns of dense content still read cleanly over it.
-  dimmed: { opacity: 0.55 },
 });
 
 export default React.memo(LivingBackground);

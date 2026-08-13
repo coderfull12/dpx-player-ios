@@ -14,6 +14,16 @@ const path = require('path');
  * config-tv would (leanback launcher entry, TV banner, optional touchscreen)
  * while leaving orientation untouched.
  *
+ * IMPORTANT — this plugin must run AFTER "@react-native-tvos/config-tv" in
+ * app.json's plugins array (config plugins run in listed order). config-tv's
+ * own Android manifest step strips android:screenOrientation unconditionally
+ * whenever EXPO_TV=1, same as this plugin was written to avoid — being listed
+ * first didn't protect anything, config-tv ran later and won. Discovered when
+ * a TV-flavored build was sideloaded onto a phone for testing and it sat in
+ * portrait instead of forcing landscape. Forcing the value back here
+ * (explicitly, not just "leaving it alone") is what makes this authoritative
+ * regardless of plugin order — belt-and-suspenders with the reorder.
+ *
  * `bannerPath` — path (relative to project root) to a 320x180 banner image.
  */
 function withAndroidTVSupport(config, { bannerPath } = {}) {
@@ -54,6 +64,10 @@ function withAndroidTVSupport(config, { bannerPath } = {}) {
         }
       }
     }
+
+    // Force it back regardless of what ran before this (see file header) —
+    // must match app.json's top-level "orientation": "landscape".
+    if (mainActivity) mainActivity.$['android:screenOrientation'] = 'landscape';
 
     const mainApplication = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
     if (bannerPath) mainApplication.$['android:banner'] = '@drawable/tv_banner';

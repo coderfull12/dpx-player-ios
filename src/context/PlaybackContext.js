@@ -1,9 +1,14 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { useVideoPlayer } from 'expo-video';
+import { Platform } from 'react-native';
+import { useVideoPlayer, setRecordingFolderUri } from 'expo-video';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Store from '../store';
 import * as Xtream from '../xtream';
 import { USER_AGENT } from '../config';
 import { IS_VLC } from '../video/LiveVideoView';
+
+// Same key SettingsScreen.js writes to when the user picks a custom folder.
+export const RECORDING_FOLDER_KEY = 'dpx_recording_folder_uri';
 
 // Container fallback order tried when a channel fails to decode — .ts first
 // (see xtream.js buildUrl comment: it's the reliable default), then HLS
@@ -55,6 +60,34 @@ export function PlaybackProvider({ children }) {
   // created unconditionally on iOS too (hooks can't be called conditionally)
   // but simply never rendered into a <VideoView> there — see LiveVideoView.
   const player = useVideoPlayer(null);
+
+  // expo-video's Android default buffers up to 50s ahead of the current
+  // playback position (ExoPlayer's DefaultLoadControl.DEFAULT_MAX_BUFFER_MS)
+  // — fine for smooth playback, but it means live recording (which tees
+  // bytes at the network layer, not the display layer — see TeeDataSource.kt)
+  // captures whatever's CURRENTLY DOWNLOADING, which can run 30+ seconds
+  // ahead of what's actually on screen. Confirmed by direct measurement: a
+  // recording meant to start at a known game-clock time started ~31s later
+  // in the broadcast than intended. Capping the forward buffer to a few
+  // seconds (still enough to absorb normal network jitter) shrinks that gap
+  // dramatically, and is a genuine improvement to channel-zap latency too —
+  // no downside for VOD, which uses its own separate per-screen player in
+  // PlayerScreen and isn't affected by this.
+  useEffect(() => {
+    try {
+      player.bufferOptions = { preferredForwardBufferDuration: 6, minBufferForPlayback: 2 };
+    } catch (e) { /* iOS: player object exists but is unused (VLC plays instead) — this can throw harmlessly there */ }
+  }, [player]);
+
+  // Restore the user's recording-folder choice once per app process — the
+  // native side (TeeDataSource.kt) doesn't persist this across restarts on
+  // its own, AsyncStorage is the real source of truth. No-op on iOS.
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    AsyncStorage.getItem(RECORDING_FOLDER_KEY).then((uri) => {
+      try { setRecordingFolderUri(uri || null); } catch (e) {}
+    });
+  }, []);
 
   // iOS plays through VLC instead (LiveVideoView/../video), which has no
   // persistent "player object" to hand around the way expo-video does — VLC

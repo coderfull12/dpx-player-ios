@@ -733,6 +733,10 @@ export default function PlayerScreen({ route, navigation }) {
   const vlcFit = IS_VLC ? vlcFitTransform(fit, res, winW, winH) : [];
   const vlcAspectRatio = IS_VLC ? vlcAspectRatioFor(fit, winW, winH) : undefined;
 
+  // surfaceType="textureView" on the VideoView below — see LiveVideoView.js's
+  // comment: the default SurfaceView is a separate OS-composited layer that
+  // can bleed a solid-color placeholder through other screens' UI; TextureView
+  // composites as an ordinary view instead.
   return (
     <View style={styles.wrap}>
       {IS_VLC ? (
@@ -754,7 +758,7 @@ export default function PlayerScreen({ route, navigation }) {
           />
         </View>
       ) : (
-        <VideoView player={player} style={StyleSheet.absoluteFill} contentFit={fit} nativeControls={false} subtitleStyle={subStyle} />
+        <VideoView player={player} style={StyleSheet.absoluteFill} contentFit={fit} nativeControls={false} subtitleStyle={subStyle} surfaceType="textureView" />
       )}
 
       {/* Freeze-frame cover during a subtitle-style reload (iOS/VLC) — the

@@ -203,15 +203,9 @@ export default function SeriesDetailScreen({ route, navigation }) {
               {meta.genre ? <Text style={styles.metaChip} numberOfLines={1}>{meta.genre}</Text> : null}
             </View>
 
-            {/* Xtream's get_series_info carries director the same as get_vod_info
-                does for movies — MovieDetailScreen already shows it, this screen
-                simply never read the field. */}
-            {meta.director ? <Text style={styles.crew}><Text style={styles.crewLabel}>{t('director')}: </Text>{meta.director}</Text> : null}
-            {meta.cast ? <Text style={styles.crew}><Text style={styles.crewLabel}>{t('cast')}: </Text>{meta.cast}</Text> : null}
-            {meta.rating ? <Stars rating={meta.rating} /> : null}
-
-            {meta.plot ? <Text style={styles.plot} numberOfLines={5}>{meta.plot}</Text> : null}
-
+            {/* Actions come right after the meta chips — before cast/plot — so
+                Watch Season is on-screen immediately on a short landscape
+                phone instead of buried below a paragraph of description text. */}
             <View style={styles.actions}>
               <TVFocusable style={styles.playBtn} onPress={watchSeason} hasTVPreferredFocus nextFocusDown={firstSeasonHandle || undefined}>
                 <Text style={styles.playBtnText}>▶  {hasResume ? t('resume') : t('watchSeason')}</Text>
@@ -225,6 +219,15 @@ export default function SeriesDetailScreen({ route, navigation }) {
                 <Text style={styles.favBtnText}>{isFav ? '★' : '☆'}  {isFav ? t('unfavorite') : t('favorite')}</Text>
               </TVFocusable>
             </View>
+
+            {/* Xtream's get_series_info carries director the same as get_vod_info
+                does for movies — MovieDetailScreen already shows it, this screen
+                simply never read the field. */}
+            {meta.director ? <Text style={styles.crew}><Text style={styles.crewLabel}>{t('director')}: </Text>{meta.director}</Text> : null}
+            {meta.cast ? <Text style={styles.crew}><Text style={styles.crewLabel}>{t('cast')}: </Text>{meta.cast}</Text> : null}
+            {meta.rating ? <Stars rating={meta.rating} /> : null}
+
+            {meta.plot ? <Text style={styles.plot} numberOfLines={5}>{meta.plot}</Text> : null}
           </View>
         </View>
 
@@ -312,7 +315,7 @@ const styles = StyleSheet.create({
   star: { fontSize: 16 },
   ratingNum: { color: COLORS.text2, fontSize: 13, fontWeight: '700', marginLeft: 8 },
   plot: { color: COLORS.text2, fontSize: IS_TV ? 15 : 13.5, lineHeight: IS_TV ? 22 : 20, marginTop: 12 },
-  actions: { flexDirection: 'row', gap: 12, marginTop: 18 },
+  actions: { flexDirection: 'row', gap: 12, marginTop: 14, flexWrap: 'wrap' },
   playBtn: { backgroundColor: COLORS.gold, borderRadius: 12, paddingVertical: IS_TV ? 15 : 13, paddingHorizontal: IS_TV ? 30 : 26 },
   playBtnText: { color: '#201500', fontWeight: '900', fontSize: IS_TV ? 15 : 14 },
   trailerBtn: { backgroundColor: 'rgba(255,255,255,0.08)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.18)', borderRadius: 12, paddingVertical: IS_TV ? 15 : 13, paddingHorizontal: IS_TV ? 24 : 20 },

@@ -1,8 +1,136 @@
+diff --git a/node_modules/expo-video/android/build.gradle b/node_modules/expo-video/android/build.gradle
+index e042495..327cae3 100644
+--- a/node_modules/expo-video/android/build.gradle
++++ b/node_modules/expo-video/android/build.gradle
+@@ -29,4 +29,9 @@ dependencies {
+   def fragment_version = "1.8.9"
+   implementation "androidx.fragment:fragment:$fragment_version"
+   implementation "androidx.fragment:fragment-ktx:$fragment_version"
++
++  // PATCHED (dpx): DocumentFile — used by TeeDataSource.kt's recording
++  // pipeline to save into a user-chosen folder via Storage Access Framework
++  // (Settings > Recording Folder), a small stable AndroidX library.
++  implementation "androidx.documentfile:documentfile:1.0.1"
+ }
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoModule.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoModule.kt
-index 65f16a5..ca7bece 100644
+index 65f16a5..fed13c0 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoModule.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoModule.kt
-@@ -417,6 +417,14 @@ private inline fun <reified T : VideoView> ViewDefinitionBuilder<T>.VideoViewCom
+@@ -63,6 +63,113 @@ class VideoModule : Module() {
+       VideoManager.cache.clear()
+     }
+ 
++    // PATCHED (dpx): live-channel recording. See TeeDataSource.kt for how
++    // this avoids opening a second network connection to the stream, and
++    // for the remux-to-mp4 + Gallery/custom-folder pipeline that runs on stop.
++    Function("isRecordingSupported") {
++      DpxRecordingFinisher.isSupported()
++    }
++
++    Function("hasEnoughStorageForRecording") {
++      val context = appContext.throwingActivity.applicationContext
++      DpxRecordingFinisher.hasEnoughFreeSpace(context)
++    }
++
++    // Called once on app boot (and whenever the user changes it in Settings)
++    // with the SAF folder URI the user picked, or null for the default
++    // Gallery location — JS's AsyncStorage value is the real source of
++    // truth, since this in-memory copy doesn't survive a process restart.
++    Function("setRecordingFolderUri") { uri: String? ->
++      DpxRecordingFinisher.customFolderUri = uri
++    }
++
++    Function("startRecording") { fileNameBase: String ->
++      val context = appContext.throwingActivity.applicationContext
++      DpxRecordingController.start(context, fileNameBase)
++    }
++
++    // Async: remuxing + the file save are real disk work, done off the main
++    // thread. Resolves { uri, error } — uri is the final content:// URI on
++    // success; error is a short stage tag ("remux" / "save") plus the
++    // underlying exception message when something failed, so a failure
++    // report says WHERE it broke instead of just "didn't work". null/null
++    // when nothing was recording.
++    AsyncFunction("stopRecording") { promise: Promise ->
++      val pending = DpxRecordingController.takeForFinishing()
++      if (pending == null) {
++        promise.resolve(mapOf("uri" to null, "error" to null, "tracks" to emptyList<String>()))
++        return@AsyncFunction
++      }
++      val context = appContext.throwingActivity.applicationContext
++      Thread {
++        var resultUri: String? = null
++        var error: String? = null
++        var tracks: List<String> = emptyList()
++        try {
++          val mp4File = java.io.File(context.cacheDir, "${pending.tempFile.nameWithoutExtension}.mp4")
++          try {
++            tracks = DpxRecordingFinisher.remuxToMp4(pending.tempFile, mp4File)
++          } catch (e: Exception) {
++            android.util.Log.e("DpxRecording", "stopRecording: remux failed", e)
++            error = "remux: ${e.message}"
++            throw e
++          }
++          val displayName = if (pending.displayNameBase.endsWith(".mp4")) pending.displayNameBase else "${pending.displayNameBase}.mp4"
++          resultUri = try {
++            DpxRecordingFinisher.saveRecording(context, mp4File, displayName)
++          } catch (e: Exception) {
++            android.util.Log.e("DpxRecording", "stopRecording: save failed", e)
++            error = "save: ${e.message}"
++            null
++          }
++          if (resultUri == null && error == null) error = "save: returned null"
++          mp4File.delete()
++        } catch (e: Exception) {
++          resultUri = null
++        } finally {
++          pending.tempFile.delete()
++          android.util.Log.d("DpxRecording", "stopRecording: done, uri=$resultUri error=$error tracks=$tracks")
++          promise.resolve(mapOf("uri" to resultUri, "error" to error, "tracks" to tracks))
++        }
++      }.start()
++    }
++
++    Function("isRecordingActive") {
++      DpxRecordingController.isActive()
++    }
++
++    Function("listRecordings") {
++      val context = appContext.throwingActivity.applicationContext
++      DpxRecordingFinisher.listRecordings(context)
++    }
++
++    Function("deleteRecording") { uri: String ->
++      val context = appContext.throwingActivity.applicationContext
++      DpxRecordingFinisher.deleteRecording(context, uri)
++    }
++
++    // PATCHED (dpx): shares a recording's content:// URI (MediaStore Gallery
++    // or SAF custom-folder document — both are content://, never file://)
++    // through Android's native share sheet. expo-sharing can't do this: its
++    // own Android implementation explicitly rejects any URI whose scheme
++    // isn't "file" (see getLocalFileFoUrl in expo-sharing's SharingModule.kt),
++    // which is exactly why the Share button silently did nothing — every
++    // recording's URI is content://, and that call was throwing every time
++    // with nothing catching or surfacing it. Building the ACTION_SEND intent
++    // directly is the standard, correct way to share a content:// URI on
++    // Android; FLAG_GRANT_READ_URI_PERMISSION is what lets the receiving app
++    // (WhatsApp, Files, whatever the user picks) actually read a URI it
++    // doesn't own without any broader storage permission.
++    Function("shareRecording") { uri: String ->
++      val activity = appContext.throwingActivity
++      val sendIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
++        type = "video/mp4"
++        putExtra(android.content.Intent.EXTRA_STREAM, android.net.Uri.parse(uri))
++        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
++      }
++      activity.startActivity(android.content.Intent.createChooser(sendIntent, null))
++    }
++
+     View(SurfaceVideoView::class) {
+       VideoViewComponent<SurfaceVideoView>()
+     }
+@@ -417,6 +524,14 @@ private inline fun <reified T : VideoView> ViewDefinitionBuilder<T>.VideoViewCom
    Prop("useExoShutter") { view: T, useExoShutter: Boolean? ->
      view.useExoShutter = useExoShutter
    }
@@ -40,10 +168,27 @@ index 0000000..bb00390
 +  @Field val background: String = "semi"
 +) : Record
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
-index 460fb7b..2823895 100644
+index 460fb7b..f1e7171 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
-@@ -36,10 +36,15 @@ fun buildOkHttpDataSourceFactory(context: Context, videoSource: VideoSource): Ok
+@@ -17,11 +17,15 @@ import okhttp3.OkHttpClient
+ 
+ @OptIn(UnstableApi::class)
+ fun buildBaseDataSourceFactory(context: Context, videoSource: VideoSource): DataSource.Factory {
+-  return if (videoSource.uri?.scheme?.startsWith("http") == true) {
++  val base = if (videoSource.uri?.scheme?.startsWith("http") == true) {
+     buildOkHttpDataSourceFactory(context, videoSource)
+   } else {
+     DefaultDataSource.Factory(context)
+   }
++  // PATCHED (dpx): wrap with TeeDataSource so live-channel recording can
++  // mirror playback bytes to a file without opening a second connection —
++  // see TeeDataSource.kt. No-op when no recording is active.
++  return TeeDataSource.Factory(base)
+ }
+ 
+ @OptIn(UnstableApi::class)
+@@ -36,10 +40,15 @@ fun buildOkHttpDataSourceFactory(context: Context, videoSource: VideoSource): Ok
  
    return OkHttpDataSource.Factory(client).apply {
      val headers = videoSource.headers
@@ -141,4 +286,1103 @@ index 52bdcd8..733815d 100644
 +      invalidate()
      }
    }
+ 
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/TeeDataSource.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/TeeDataSource.kt
+new file mode 100644
+index 0000000..80b4c53
+--- /dev/null
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/TeeDataSource.kt
+@@ -0,0 +1,766 @@
++// PATCHED (dpx): live-channel recording. Adds NO new network connection —
++// this wraps the SAME DataSource the player already opens for playback and
++// mirrors bytes read for playback into a temp file on disk. Critical for
++// IPTV subscriptions limited to a single concurrent connection: the provider
++// only ever sees the one normal playback connection, recording or not.
++//
++// Pipeline: raw MPEG-TS bytes are teed into a private cache file while
++// recording (cheap, no permissions). On stop, DpxRecordingFinisher remuxes
++// (repackages, no re-encode) that into a real .mp4 container and saves it
++// either to the public Gallery via MediaStore, or into a user-chosen folder
++// via Storage Access Framework (SAF) if one was set — both are permission-
++// free: a NEW file an app creates via either API needs no storage permission
++// on any Android version, only touching files it didn't create does.
++// MediaStore path is Android 10+ only; older devices are told recording
++// isn't available rather than requesting a broad legacy storage permission
++// for a non-essential feature.
++package expo.modules.video
++
++import android.content.ContentValues
++import android.content.Context
++import android.media.MediaCodec
++import android.media.MediaExtractor
++import android.media.MediaFormat
++import android.media.MediaMuxer
++import android.net.Uri
++import android.os.Build
++import android.os.StatFs
++import android.provider.DocumentsContract
++import android.provider.MediaStore
++import androidx.annotation.OptIn
++import androidx.documentfile.provider.DocumentFile
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.datasource.DataSource
++import java.io.File
++import java.io.FileOutputStream
++import java.io.IOException
++import java.nio.ByteBuffer
++
++data class DpxPendingRecording(val tempFile: File, val displayNameBase: String)
++
++/**
++ * Process-wide recording state, checked by every active TeeDataSource on
++ * each read(). Only one recording can be active at a time (matches the app
++ * having one live player active at a time).
++ */
++object DpxRecordingController {
++  @Volatile private var outputStream: FileOutputStream? = null
++  @Volatile private var tempFile: File? = null
++  @Volatile private var displayNameBase: String? = null
++  // Diagnostic only — lets takeForFinishing() log how many bytes actually
++  // reached disk, the single fastest way to tell "TeeDataSource never saw
++  // any playback reads" apart from "it recorded fine but remux/save failed".
++  @Volatile private var bytesWritten: Long = 0
++
++  @Synchronized
++  fun start(context: Context, fileNameBase: String): Boolean {
++    stopInternal()
++    return try {
++      val temp = File(context.cacheDir, "dpx_rec_${System.currentTimeMillis()}.ts")
++      outputStream = FileOutputStream(temp)
++      tempFile = temp
++      displayNameBase = fileNameBase
++      bytesWritten = 0
++      android.util.Log.d("DpxRecording", "start: OK, temp=${temp.absolutePath}")
++      true
++    } catch (e: IOException) {
++      android.util.Log.e("DpxRecording", "start: FAILED to open temp file", e)
++      outputStream = null
++      tempFile = null
++      displayNameBase = null
++      false
++    }
++  }
++
++  @Synchronized
++  fun write(buffer: ByteArray, offset: Int, length: Int) {
++    val stream = outputStream ?: return
++    try {
++      stream.write(buffer, offset, length)
++      bytesWritten += length
++    } catch (e: IOException) {
++      // Storage almost certainly ran out mid-recording. Close the stream so
++      // isActive() flips to false right away (the UI polls this and reacts
++      // immediately instead of showing a ticking timer for a dead
++      // recording) — but deliberately do NOT clear tempFile/displayNameBase
++      // here like a normal stop would: whatever was captured before the
++      // failure is still a valid, playable (just shorter) clip, and
++      // takeForFinishing() needs those fields intact to remux and save it
++      // instead of silently orphaning it in cache.
++      android.util.Log.e("DpxRecording", "write: IOException, stopping tee (bytesWritten=$bytesWritten)", e)
++      try { stream.close() } catch (e2: IOException) {}
++      outputStream = null
++    }
++  }
++
++  fun isActive(): Boolean = outputStream != null
++
++  /** Closes the temp file and hands it off for remuxing — returns null if
++   * nothing was active. The caller (VideoModule) does the remux/insert work
++   * on a background thread; this object's job ends at handing over the file. */
++  @Synchronized
++  fun takeForFinishing(): DpxPendingRecording? {
++    val stream = outputStream
++    val file = tempFile
++    val name = displayNameBase
++    val written = bytesWritten
++    outputStream = null
++    tempFile = null
++    displayNameBase = null
++    android.util.Log.d("DpxRecording", "takeForFinishing: file=${file?.absolutePath} bytesWritten=$written fileLength=${file?.length()}")
++    if (file == null || name == null) return null
++    try {
++      stream?.flush()
++      stream?.close()
++    } catch (e: IOException) {
++      // Best-effort close — the file may be partially written but is not corrupt.
++    }
++    return DpxPendingRecording(file, name)
++  }
++
++  private fun stopInternal() {
++    try {
++      outputStream?.flush()
++      outputStream?.close()
++    } catch (e: IOException) {
++    }
++    outputStream = null
++    tempFile = null
++    displayNameBase = null
++  }
++}
++
++/** Post-processing: repackage the raw .ts into .mp4 and hand it to either the
++ * public Gallery (default) or a user-chosen SAF folder. All functions here
++ * are meant to run off the main thread — remuxing and file I/O both do real
++ * disk work. */
++object DpxRecordingFinisher {
++  fun isSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
++
++  private const val MIN_FREE_BYTES = 200L * 1024 * 1024 // 200MB headroom before allowing a new recording
++
++  /** Checked BEFORE starting a recording so the UI can show a clear "not
++   * enough storage" message up front instead of failing confusingly later. */
++  fun hasEnoughFreeSpace(context: Context): Boolean {
++    return try {
++      StatFs(context.cacheDir.path).availableBytes >= MIN_FREE_BYTES
++    } catch (e: Exception) {
++      true // never block recording over a failed space check itself
++    }
++  }
++
++  private const val TS_PACKET_SIZE = 188
++  private const val TS_SYNC_BYTE = 0x47.toByte()
++
++  /** Recording starts capturing bytes wherever the player's HTTP connection
++   * happens to be mid-stream — there's no reason byte 0 of the temp file
++   * lands on a TS packet boundary. Android's native `MediaExtractor` MPEG-TS
++   * sniffer (unlike ExoPlayer's own, more tolerant one) requires the file to
++   * open exactly ON a sync byte; it doesn't scan for alignment. That mismatch
++   * is what "Failed to instantiate extractor" on a clearly non-empty file
++   * actually means. Scans up to `scanLimit` bytes for a position where 0x47
++   * repeats at three consecutive 188-byte intervals (one match could be
++   * coincidental in an 8-bit-random byte stream; three in a row essentially
++   * can't be) and returns that byte offset, or -1 if none was found. */
++  private fun findTsSyncOffset(raf: java.io.RandomAccessFile, scanLimit: Int = 512 * 1024): Int {
++    val len = minOf(raf.length(), scanLimit.toLong()).toInt()
++    if (len < TS_PACKET_SIZE * 3) return -1
++    val data = ByteArray(len)
++    raf.seek(0)
++    raf.readFully(data)
++    for (i in 0 until len - TS_PACKET_SIZE * 3) {
++      if (data[i] != TS_SYNC_BYTE) continue
++      if (data[i + TS_PACKET_SIZE] == TS_SYNC_BYTE && data[i + TS_PACKET_SIZE * 2] == TS_SYNC_BYTE) {
++        return i
++      }
++    }
++    return -1
++  }
++
++  private data class EncodedAudioSample(val data: ByteArray, val presentationTimeUs: Long, val flags: Int)
++
++  /** Why the last audio transcode failed, if it did — folded into the summary
++   * remuxToMp4 returns so a silent/absent audio track reports its own cause
++   * instead of just "it didn't work". */
++  @Volatile private var lastAudioError: String? = null
++
++  private class ExtractorHandle(val extractor: MediaExtractor, private val raf: java.io.RandomAccessFile?) {
++    fun release() {
++      try { extractor.release() } catch (e: Exception) {}
++      try { raf?.close() } catch (e: Exception) {}
++    }
++  }
++
++  /** Every pass over the recording gets its OWN file handle. Several
++   * MediaExtractors sharing one RandomAccessFile would also share that
++   * file's single offset, so the passes would fight over it. */
++  private fun openExtractor(input: File, syncOffset: Int): ExtractorHandle {
++    val extractor = MediaExtractor()
++    try {
++      return if (syncOffset > 0) {
++        val raf = java.io.RandomAccessFile(input, "r")
++        try {
++          extractor.setDataSource(raf.fd, syncOffset.toLong(), raf.length() - syncOffset)
++        } catch (e: Exception) {
++          try { raf.close() } catch (e2: Exception) {}
++          throw e
++        }
++        ExtractorHandle(extractor, raf)
++      } else {
++        extractor.setDataSource(input.absolutePath)
++        ExtractorHandle(extractor, null)
++      }
++    } catch (e: Exception) {
++      extractor.release()
++      throw e
++    }
++  }
++
++  /** Android's MPEG-TS extractor reports AAC tracks with **channel-count 0**
++   * (ExoPlayer issue #7095 — the TS parser doesn't recover the real channel
++   * count from the elementary stream, while VLC/ffmpeg do). Handing that
++   * format straight to MediaCodec.configure() makes the AAC decoder refuse to
++   * initialise, which is exactly what turned this whole transcode into a
++   * silent no-op. Patch the impossible values to sane defaults before
++   * configuring; the decoder reports the true values back via
++   * INFO_OUTPUT_FORMAT_CHANGED once it's running, and that's what the encoder
++   * is then set up from. */
++  private fun sanitizeDecoderFormat(src: MediaFormat): MediaFormat {
++    val channels = if (src.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) src.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 0
++    val rate = if (src.containsKey(MediaFormat.KEY_SAMPLE_RATE)) src.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
++    val mime = src.getString(MediaFormat.KEY_MIME) ?: MediaFormat.MIMETYPE_AUDIO_AAC
++    // Built key-by-key rather than with MediaFormat's copy constructor, which
++    // is API 29+ and would trip the release build's NewApi lint.
++    val fmt = MediaFormat.createAudioFormat(mime, if (rate > 0) rate else 48000, if (channels > 0) channels else 2)
++    // csd-0 carries the AudioSpecificConfig the decoder needs; without it a
++    // raw AAC stream can't be initialised at all.
++    for (key in listOf("csd-0", "csd-1")) {
++      if (src.containsKey(key)) src.getByteBuffer(key)?.let { fmt.setByteBuffer(key, it) }
++    }
++    for (key in listOf(MediaFormat.KEY_IS_ADTS, MediaFormat.KEY_AAC_PROFILE, MediaFormat.KEY_MAX_INPUT_SIZE)) {
++      if (src.containsKey(key)) fmt.setInteger(key, src.getInteger(key))
++    }
++    android.util.Log.d("DpxRecording", "sanitizeDecoderFormat: channels $channels -> ${fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)}, rate $rate -> ${fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)}, csd0=${src.containsKey("csd-0")}")
++    return fmt
++  }
++
++  private data class PcmChunk(val data: ByteArray, val presentationTimeUs: Long)
++
++  /** Pass 1 — decode the recorded audio track to PCM chunks, each tagged with
++   * the decoder's OWN reported timestamp for that chunk (MediaCodec
++   * propagates the timestamp of the input access unit that produced it —
++   * this is real, decoder-measured timing, not something reconstructed
++   * afterward). Keeping each chunk's real timestamp instead of assuming a
++   * perfectly constant sample rate is what pass 2 needs to avoid drifting
++   * out of sync on longer recordings. Returns (sampleRate, channelCount,
++   * chunks) using the DECODER's reported format, which is authoritative —
++   * the extractor's own numbers are the unreliable ones (see
++   * sanitizeDecoderFormat). Throws on codec failure; the caller turns that
++   * into a video-only recording rather than losing the whole clip. */
++  private fun decodeAudioToPcm(input: File, syncOffset: Int, audioTrackIndex: Int, sourceFormat: MediaFormat): Triple<Int, Int, List<PcmChunk>> {
++    val handle = openExtractor(input, syncOffset)
++    var decoder: MediaCodec? = null
++    try {
++      handle.extractor.selectTrack(audioTrackIndex)
++      val mime = sourceFormat.getString(MediaFormat.KEY_MIME)
++        ?: throw IllegalStateException("audio track has no mime type")
++      val decFormat = sanitizeDecoderFormat(sourceFormat)
++      var sampleRate = decFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
++      var channelCount = decFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
++
++      decoder = MediaCodec.createDecoderByType(mime)
++      decoder.configure(decFormat, null, null, 0)
++      decoder.start()
++
++      val chunks = ArrayList<PcmChunk>()
++      val info = MediaCodec.BufferInfo()
++      val timeoutUs = 10_000L
++      var inputDone = false
++      var outputDone = false
++      // Purely a stuck-codec backstop so a wedged decoder can't hang the
++      // stopRecording() promise (and the UI) forever — no real recording
++      // comes close to this many buffer events.
++      var guard = 0
++      while (!outputDone && guard++ < 2_000_000) {
++        if (!inputDone) {
++          val inIndex = decoder.dequeueInputBuffer(timeoutUs)
++          if (inIndex >= 0) {
++            val inBuf = decoder.getInputBuffer(inIndex)!!
++            val size = handle.extractor.readSampleData(inBuf, 0)
++            if (size < 0) {
++              decoder.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
++              inputDone = true
++            } else {
++              decoder.queueInputBuffer(inIndex, 0, size, handle.extractor.sampleTime, 0)
++              handle.extractor.advance()
++            }
++          }
++        }
++        val outIndex = decoder.dequeueOutputBuffer(info, timeoutUs)
++        if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
++          val actual = decoder.outputFormat
++          if (actual.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sampleRate = actual.getInteger(MediaFormat.KEY_SAMPLE_RATE)
++          if (actual.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channelCount = actual.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
++          android.util.Log.d("DpxRecording", "decodeAudioToPcm: decoder reports rate=$sampleRate channels=$channelCount")
++        } else if (outIndex >= 0) {
++          if (info.size > 0) {
++            val buf = decoder.getOutputBuffer(outIndex)!!
++            buf.position(info.offset)
++            buf.limit(info.offset + info.size)
++            val chunk = ByteArray(info.size)
++            buf.get(chunk)
++            chunks.add(PcmChunk(chunk, info.presentationTimeUs))
++          }
++          val eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
++          decoder.releaseOutputBuffer(outIndex, false)
++          if (eos) outputDone = true
++        }
++      }
++      if (sampleRate <= 0) sampleRate = 48000
++      if (channelCount <= 0) channelCount = 2
++      android.util.Log.d("DpxRecording", "decodeAudioToPcm: decoded ${chunks.size} PCM chunks, ${chunks.sumOf { it.data.size }} bytes")
++      return Triple(sampleRate, channelCount, chunks)
++    } finally {
++      try { decoder?.stop() } catch (e: Exception) {}
++      try { decoder?.release() } catch (e: Exception) {}
++      handle.release()
++    }
++  }
++
++  /** Pass 2 — encode the PCM chunks back to AAC, one clean access unit per
++   * sample. Each chunk keeps the REAL timestamp the decoder reported for it
++   * (see decodeAudioToPcm) — fed straight through to the encoder rather than
++   * recomputed from a byte-position/sample-rate assumption, so the result
++   * can't drift out of sync over a long recording the way that assumption
++   * would if actual decode timing wasn't perfectly uniform. Buffers the
++   * encoded output in memory (AAC at 128kbps is ~1MB/minute) because
++   * MediaMuxer can't be started until every track's final format is known,
++   * and the encoder only reports its own format once encoding is underway. */
++  private fun encodePcmToAac(chunks: List<PcmChunk>, sampleRate: Int, channelCount: Int): Pair<MediaFormat, List<EncodedAudioSample>> {
++    val requested = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount)
++    requested.setInteger(MediaFormat.KEY_AAC_PROFILE, android.media.MediaCodecInfo.CodecProfileLevel.AACObjectLC)
++    requested.setInteger(MediaFormat.KEY_BIT_RATE, if (channelCount > 1) 128_000 else 64_000)
++    val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
++    val output = ArrayList<EncodedAudioSample>()
++    var finalFormat: MediaFormat? = null
++    try {
++      encoder.configure(requested, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
++      encoder.start()
++      val bytesPerFrame = channelCount * 2 // 16-bit PCM
++      val info = MediaCodec.BufferInfo()
++      val timeoutUs = 10_000L
++      var outputDone = false
++      // Index into `chunks`, and a byte offset within the chunk currently
++      // being fed — a chunk bigger than the encoder's actual input buffer
++      // gets split across multiple queueInputBuffer calls rather than
++      // overflowing (which is exactly the bug the previous version had).
++      var chunkIndex = 0
++      var chunkOffset = 0
++      var inputDone = false
++      var guard = 0
++      while (!outputDone && guard++ < 2_000_000) {
++        if (!inputDone) {
++          val inIndex = encoder.dequeueInputBuffer(timeoutUs)
++          if (inIndex >= 0) {
++            val inBuf = encoder.getInputBuffer(inIndex)!!
++            inBuf.clear()
++            if (chunkIndex >= chunks.size) {
++              encoder.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
++              inputDone = true
++            } else {
++              val chunk = chunks[chunkIndex]
++              val remaining = chunk.data.size - chunkOffset
++              val n = minOf(remaining, inBuf.capacity())
++              // A sub-chunk (split point) inherits the parent chunk's
++              // timestamp plus however many sample-frames were already fed
++              // from it — accurate, and the offset within one ~4KB decoder
++              // chunk is far too small for any drift to matter even if it
++              // wasn't.
++              val ptsUs = chunk.presentationTimeUs + (chunkOffset / bytesPerFrame) * 1_000_000L / sampleRate
++              inBuf.put(chunk.data, chunkOffset, n)
++              encoder.queueInputBuffer(inIndex, 0, n, ptsUs, 0)
++              chunkOffset += n
++              if (chunkOffset >= chunk.data.size) { chunkIndex++; chunkOffset = 0 }
++            }
++          }
++        }
++        val outIndex = encoder.dequeueOutputBuffer(info, timeoutUs)
++        if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
++          finalFormat = encoder.outputFormat
++        } else if (outIndex >= 0) {
++          // CODEC_CONFIG carries csd-0, which reaches the muxer through
++          // the output format instead — writing it as a sample too would
++          // corrupt the track.
++          if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0) {
++            val buf = encoder.getOutputBuffer(outIndex)!!
++            buf.position(info.offset)
++            buf.limit(info.offset + info.size)
++            val data = ByteArray(info.size)
++            buf.get(data)
++            output.add(EncodedAudioSample(data, info.presentationTimeUs, info.flags))
++          }
++          val eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
++          encoder.releaseOutputBuffer(outIndex, false)
++          if (eos) outputDone = true
++        }
++      }
++      val fmt = finalFormat
++        ?: throw IllegalStateException("encoder never reported an output format (encoded ${output.size} samples)")
++      android.util.Log.d("DpxRecording", "encodePcmToAac: produced ${output.size} AAC samples")
++      return fmt to output
++    } finally {
++      try { encoder.stop() } catch (e: Exception) {}
++      try { encoder.release() } catch (e: Exception) {}
++    }
++  }
++
++  /** Decodes the recorded audio to PCM and re-encodes it to clean AAC rather
++   * than copying MediaExtractor's raw access units straight through.
++   *
++   * Two separate problems make the direct copy unusable, and both are in
++   * Android's TS demuxer rather than in this app: it reports AAC tracks with
++   * channel-count 0 (ExoPlayer #7095), and it hands back access units whose
++   * boundaries don't line up with real AAC frames for the multi-subframe
++   * LATM packing DVB/IPTV broadcasts use. The result muxed into an MP4 looked
++   * perfectly healthy — right mime, right csd-0, plenty of bytes — and was
++   * silent on playback. Round-tripping through MediaCodec's actual AAC
++   * decoder (far more capable than the extractor's frame splitter) resolves
++   * both: whatever it decodes is re-encoded into properly framed AAC.
++   *
++   * Returns null and records `lastAudioError` if anything throws — a
++   * video-only recording is a much better outcome than losing the clip. */
++  private fun transcodeAudioTrack(input: File, syncOffset: Int, audioTrackIndex: Int, sourceFormat: MediaFormat): Pair<MediaFormat, List<EncodedAudioSample>>? {
++    return try {
++      val (sampleRate, channelCount, chunks) = decodeAudioToPcm(input, syncOffset, audioTrackIndex, sourceFormat)
++      if (chunks.isEmpty()) throw IllegalStateException("decoder produced no PCM")
++      val result = encodePcmToAac(chunks, sampleRate, channelCount)
++      lastAudioError = null
++      result
++    } catch (e: Exception) {
++      android.util.Log.e("DpxRecording", "transcodeAudioTrack failed, continuing video-only", e)
++      lastAudioError = "${e.javaClass.simpleName}: ${e.message}"
++      null
++    }
++  }
++
++  /** Repackages `input` (raw MPEG-TS) into `output` (.mp4). Video is copied
++   * through untouched (no re-encode, no quality loss — the direct-copy remux
++   * always worked fine for it). Audio goes through transcodeAudioTrack's
++   * decode/re-encode pipeline instead of a direct copy — see that function's
++   * doc for why the direct copy silently produced inaudible output.
++   *
++   * Throws a descriptive IllegalStateException (instead of letting a vaguer
++   * one surface from MediaMuxer.start()) when the input has no usable
++   * audio/video track at all — that's the single most likely total failure
++   * (e.g. a recording stopped before even one PAT/PMT + keyframe cycle
++   * arrived in the raw TS bytes).
++   *
++   * Returns a short diagnostic string per muxed track (mime, sample count,
++   * byte count, whether codec-config was present) — surfaced up to the JS
++   * side temporarily in the success toast, since there's no adb access on
++   * most of the boxes this runs on. */
++  fun remuxToMp4(input: File, output: File): List<String> {
++    android.util.Log.d("DpxRecording", "remuxToMp4: input=${input.absolutePath} size=${input.length()}")
++    lastAudioError = null
++
++    val syncOffset = java.io.RandomAccessFile(input, "r").use { findTsSyncOffset(it) }
++    android.util.Log.d("DpxRecording", "remuxToMp4: tsSyncOffset=$syncOffset")
++
++    fun probeTracks(offset: Int): Triple<Int, MediaFormat?, Pair<Int, MediaFormat?>> {
++      val handle = openExtractor(input, offset)
++      try {
++        var vIdx = -1; var vFmt: MediaFormat? = null
++        var aIdx = -1; var aFmt: MediaFormat? = null
++        for (i in 0 until handle.extractor.trackCount) {
++          val format = handle.extractor.getTrackFormat(i)
++          val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
++          android.util.Log.d("DpxRecording", "remuxToMp4: probe(offset=$offset) track $i mime=$mime format=$format")
++          if (mime.startsWith("video/") && vIdx < 0) { vIdx = i; vFmt = format }
++          if (mime.startsWith("audio/") && aIdx < 0) { aIdx = i; aFmt = format }
++        }
++        return Triple(vIdx, vFmt, aIdx to aFmt)
++      } finally {
++        handle.release()
++      }
++    }
++
++    var effectiveOffset = syncOffset
++    var (videoIndex, videoFormat, audioPair) = try {
++      probeTracks(syncOffset)
++    } catch (e: Exception) {
++      throw IllegalStateException("setDataSource failed, input file is ${input.length()} bytes (exists=${input.exists()}), tsSyncOffset=$syncOffset: ${e.message}", e)
++    }
++    var (audioIndex, audioFormat) = audioPair
++    if (videoIndex < 0 && audioIndex < 0 && syncOffset > 0) {
++      // The aligned offset itself found nothing at all — fall back to the
++      // untrimmed file rather than failing outright. A real, playable
++      // (if maybe not perfectly-aligned) track beats a hard error.
++      android.util.Log.e("DpxRecording", "remuxToMp4: no tracks at tsSyncOffset=$syncOffset, retrying from byte 0")
++      effectiveOffset = 0
++      val retry = try { probeTracks(0) } catch (e: Exception) { null }
++      if (retry != null) {
++        videoIndex = retry.first; videoFormat = retry.second
++        audioIndex = retry.third.first; audioFormat = retry.third.second
++      }
++    }
++    if (videoIndex < 0 && audioIndex < 0) {
++      throw IllegalStateException("no audio/video track found in recorded data (bytes=${input.length()}, tsSyncOffset=$syncOffset)")
++    }
++
++    var finalAudioFormat: MediaFormat? = null
++    var encodedAudio: List<EncodedAudioSample>? = null
++    val srcAudioFormat = audioFormat
++    if (audioIndex >= 0 && srcAudioFormat != null) {
++      transcodeAudioTrack(input, effectiveOffset, audioIndex, srcAudioFormat)?.let { (fmt, samples) ->
++        finalAudioFormat = fmt
++        encodedAudio = samples
++      }
++    }
++
++    val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
++    val muxVideoIdx = if (videoFormat != null) muxer.addTrack(videoFormat) else -1
++    val muxAudioIdx = finalAudioFormat?.let { muxer.addTrack(it) } ?: -1
++    if (muxVideoIdx < 0 && muxAudioIdx < 0) {
++      muxer.release()
++      throw IllegalStateException("nothing to mux (video present=${videoFormat != null}, audio transcode error=$lastAudioError)")
++    }
++    muxer.start()
++
++    // The shared timeline's zero point MUST be the earlier of the two
++    // tracks' real first timestamps, not just video's — video and audio are
++    // independently timestamped PES streams that don't start at exactly the
++    // same instant, and previously using video's first sample as the base
++    // meant any audio sample that genuinely started before it went negative
++    // and got clamped to 0. That silently bunched up the earliest real audio
++    // at the very start of the file and shifted everything after it — a
++    // constant, whole-clip desync starting from frame one, not a drift.
++    // Picking whichever track truly started first means neither track ever
++    // needs clamping, so the real gap between them (however small) is
++    // preserved instead of destroyed.
++    val audio = encodedAudio
++    val audioMinPts = audio?.minOfOrNull { it.presentationTimeUs }
++    var videoFirstPts: Long? = null
++    if (videoIndex >= 0 && muxVideoIdx >= 0) {
++      val peek = openExtractor(input, effectiveOffset)
++      try {
++        peek.extractor.selectTrack(videoIndex)
++        val pts = peek.extractor.sampleTime
++        if (pts >= 0) videoFirstPts = pts
++      } finally {
++        peek.release()
++      }
++    }
++    val ptsBase = listOfNotNull(videoFirstPts, audioMinPts).minOrNull() ?: 0L
++    android.util.Log.d("DpxRecording", "remuxToMp4: videoFirstPts=$videoFirstPts audioMinPts=$audioMinPts -> ptsBase=$ptsBase")
++
++    var videoSamples = 0
++    var videoBytes = 0L
++    if (videoIndex >= 0 && muxVideoIdx >= 0) {
++      val vHandle = openExtractor(input, effectiveOffset)
++      try {
++        vHandle.extractor.selectTrack(videoIndex)
++        val buffer = ByteBuffer.allocate(1024 * 1024)
++        val bufferInfo = MediaCodec.BufferInfo()
++        while (true) {
++          buffer.clear()
++          val sampleSize = vHandle.extractor.readSampleData(buffer, 0)
++          if (sampleSize < 0) break
++          bufferInfo.offset = 0
++          bufferInfo.size = sampleSize
++          bufferInfo.presentationTimeUs = maxOf(0L, vHandle.extractor.sampleTime - ptsBase)
++          bufferInfo.flags = vHandle.extractor.sampleFlags
++          muxer.writeSampleData(muxVideoIdx, buffer, bufferInfo)
++          videoSamples++; videoBytes += sampleSize
++          vHandle.extractor.advance()
++        }
++      } finally {
++        vHandle.release()
++      }
++    }
++
++    var audioSamples = 0
++    var audioBytes = 0L
++    if (audio != null && muxAudioIdx >= 0) {
++      val bufferInfo = MediaCodec.BufferInfo()
++      for (s in audio) {
++        val buf = ByteBuffer.wrap(s.data)
++        bufferInfo.offset = 0
++        bufferInfo.size = s.data.size
++        bufferInfo.presentationTimeUs = maxOf(0L, s.presentationTimeUs - ptsBase)
++        bufferInfo.flags = s.flags
++        muxer.writeSampleData(muxAudioIdx, buf, bufferInfo)
++        audioSamples++; audioBytes += s.data.size
++      }
++    }
++
++    muxer.stop()
++    muxer.release()
++
++    val summary = ArrayList<String>()
++    videoFormat?.let { summary.add("${it.getString(MediaFormat.KEY_MIME)}(samples=$videoSamples,bytes=${videoBytes / 1024}K)") }
++    if (audioIndex >= 0) {
++      val fmt = finalAudioFormat
++      summary.add(
++        if (fmt != null) "${fmt.getString(MediaFormat.KEY_MIME)}(transcoded,samples=$audioSamples,bytes=${audioBytes / 1024}K)"
++        else "audio-FAILED(${lastAudioError ?: "unknown"})"
++      )
++    }
++    return summary
++  }
++
++  private const val GALLERY_FOLDER = "Movies/DPX Player"
++
++  // Set from JS (Settings > Recording Folder) via VideoModule's
++  // setRecordingFolderUri — a SAF tree URI the user explicitly picked
++  // through Android's own folder picker, or null for the default Gallery
++  // location. JS re-sends this once on every app boot (its own AsyncStorage
++  // value is the real source of truth; this in-memory copy doesn't survive
++  // a process restart on its own).
++  @Volatile var customFolderUri: String? = null
++
++  /** Saves `mp4File` either into the user-chosen SAF folder (if set) or the
++   * public Gallery (Movies/DPX Player) otherwise. Returns the resulting
++   * content:// URI, or null if it failed / (Gallery path) the platform
++   * doesn't support it (pre-Android 10). */
++  fun saveRecording(context: Context, mp4File: File, displayName: String): String? {
++    val folder = customFolderUri
++    return if (folder != null) saveIntoCustomFolder(context, mp4File, displayName, folder)
++    else insertIntoGallery(context, mp4File, displayName)
++  }
++
++  private fun saveIntoCustomFolder(context: Context, mp4File: File, displayName: String, folderUri: String): String? {
++    return try {
++      val dir = DocumentFile.fromTreeUri(context, Uri.parse(folderUri)) ?: return null
++      val doc = dir.createFile("video/mp4", displayName) ?: return null
++      context.contentResolver.openOutputStream(doc.uri)?.use { out ->
++        mp4File.inputStream().use { it.copyTo(out) }
++      }
++      doc.uri.toString()
++    } catch (e: Exception) {
++      android.util.Log.e("DpxRecording", "saveIntoCustomFolder failed", e)
++      null
++    }
++  }
++
++  private fun insertIntoGallery(context: Context, mp4File: File, displayName: String): String? {
++    if (!isSupported()) return null
++    val resolver = context.contentResolver
++    val values = ContentValues().apply {
++      put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
++      put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
++      put(MediaStore.Video.Media.RELATIVE_PATH, GALLERY_FOLDER)
++      put(MediaStore.Video.Media.IS_PENDING, 1)
++    }
++    val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
++    return try {
++      resolver.openOutputStream(uri)?.use { out -> mp4File.inputStream().use { it.copyTo(out) } }
++      values.clear()
++      values.put(MediaStore.Video.Media.IS_PENDING, 0)
++      resolver.update(uri, values, null, null)
++      uri.toString()
++    } catch (e: IOException) {
++      android.util.Log.e("DpxRecording", "insertIntoGallery failed", e)
++      resolver.delete(uri, null, null)
++      null
++    }
++  }
++
++  fun listRecordings(context: Context): List<Map<String, Any>> {
++    val folder = customFolderUri
++    return if (folder != null) listCustomFolderRecordings(context, folder) else listGalleryRecordings(context)
++  }
++
++  private fun listCustomFolderRecordings(context: Context, folderUri: String): List<Map<String, Any>> {
++    val dir = DocumentFile.fromTreeUri(context, Uri.parse(folderUri)) ?: return emptyList()
++    return dir.listFiles()
++      .filter { it.isFile && (it.type?.startsWith("video/") == true) }
++      .sortedByDescending { it.lastModified() }
++      .map {
++        mapOf(
++          "name" to (it.name ?: "Recording"),
++          "uri" to it.uri.toString(),
++          "size" to it.length(),
++          "modifiedAt" to it.lastModified()
++        )
++      }
++  }
++
++  private fun listGalleryRecordings(context: Context): List<Map<String, Any>> {
++    if (!isSupported()) return emptyList()
++    val resolver = context.contentResolver
++    val projection = arrayOf(
++      MediaStore.Video.Media._ID,
++      MediaStore.Video.Media.DISPLAY_NAME,
++      MediaStore.Video.Media.SIZE,
++      MediaStore.Video.Media.DATE_MODIFIED
++    )
++    val selection = "${MediaStore.Video.Media.RELATIVE_PATH} = ?"
++    val args = arrayOf("$GALLERY_FOLDER/")
++    val sort = "${MediaStore.Video.Media.DATE_MODIFIED} DESC"
++    val out = ArrayList<Map<String, Any>>()
++    resolver.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, projection, selection, args, sort)?.use { c ->
++      val idCol = c.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
++      val nameCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
++      val sizeCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
++      val dateCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
++      while (c.moveToNext()) {
++        val id = c.getLong(idCol)
++        val uri = Uri.withAppendedPath(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id.toString())
++        out.add(
++          mapOf(
++            "name" to c.getString(nameCol),
++            "uri" to uri.toString(),
++            "size" to c.getLong(sizeCol),
++            "modifiedAt" to c.getLong(dateCol) * 1000L
++          )
++        )
++      }
++    }
++    return out
++  }
++
++  /** Deletes a recording this app previously saved — either a SAF document
++   * (custom folder) or a MediaStore entry (Gallery). Apps may always delete
++   * items they created themselves via either API without any special
++   * permission — only touching another app's files/media needs one. */
++  fun deleteRecording(context: Context, uriString: String): Boolean {
++    val uri = Uri.parse(uriString)
++    return try {
++      if (uri.authority == "com.android.externalstorage.documents" || DocumentsContract.isDocumentUri(context, uri)) {
++        DocumentsContract.deleteDocument(context.contentResolver, uri)
++      } else {
++        context.contentResolver.delete(uri, null, null) > 0
++      }
++    } catch (e: Exception) {
++      false
++    }
++  }
++}
++
++/** Delegates every DataSource call to `upstream` untouched, except read() —
++ * which also mirrors the bytes it returns into DpxRecordingController when a
++ * recording is active. When no recording is active this is a single extra
++ * boolean check per read(), otherwise a no-op — zero cost to normal playback. */
++@OptIn(UnstableApi::class)
++class TeeDataSource(private val upstream: DataSource) : DataSource by upstream {
++  // Diagnostic only — confirms this DataSource instance is actually the one
++  // being read from during playback (vs. some other, unwrapped instance
++  // ExoPlayer might construct through a path this patch didn't cover).
++  private var loggedFirstRead = false
++
++  override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
++    val bytesRead = upstream.read(buffer, offset, length)
++    if (!loggedFirstRead && bytesRead > 0) {
++      loggedFirstRead = true
++      android.util.Log.d("DpxRecording", "TeeDataSource: first read, bytesRead=$bytesRead, recordingActive=${DpxRecordingController.isActive()}")
++    }
++    if (bytesRead > 0 && DpxRecordingController.isActive()) {
++      DpxRecordingController.write(buffer, offset, bytesRead)
++    }
++    return bytesRead
++  }
++
++  class Factory(private val upstreamFactory: DataSource.Factory) : DataSource.Factory {
++    override fun createDataSource(): DataSource = TeeDataSource(upstreamFactory.createDataSource())
++  }
++}
+diff --git a/node_modules/expo-video/build/VideoModule.d.ts b/node_modules/expo-video/build/VideoModule.d.ts
+index c117d8c..c450c9f 100644
+--- a/node_modules/expo-video/build/VideoModule.d.ts
++++ b/node_modules/expo-video/build/VideoModule.d.ts
+@@ -32,4 +32,76 @@ export declare function setVideoCacheSizeAsync(sizeBytes: number): Promise<void>
+  * @platform ios
+  */
+ export declare function getCurrentVideoCacheSize(): number;
++/**
++ * PATCHED (dpx): whether this device supports recording (Android 10+).
++ * @platform android
++ */
++export declare function isRecordingSupported(): boolean;
++/**
++ * PATCHED (dpx): whether there's enough free storage to start a new
++ * recording — check this BEFORE calling startRecording() so the UI can show
++ * a clear "not enough storage" message instead of a confusing failure later.
++ * @platform android
++ */
++export declare function hasEnoughStorageForRecording(): boolean;
++/**
++ * PATCHED (dpx): sets the folder recordings are saved into — a SAF tree URI
++ * from expo-file-system's StorageAccessFramework.requestDirectoryPermissionsAsync(),
++ * or null to use the default public Gallery location (Movies/DPX Player).
++ * Call this once on every app boot with your persisted choice (this native
++ * value does not survive a process restart on its own) and again whenever
++ * the user changes it in Settings.
++ * @platform android
++ */
++export declare function setRecordingFolderUri(uri: string | null): void;
++/**
++ * PATCHED (dpx): starts recording the currently playing live stream,
++ * reusing the player's own connection (no second connection opened). The
++ * raw stream is captured to a private temp file; call stopRecording() to
++ * finish it into a real .mp4 saved to the Gallery or a custom folder.
++ * @param fileNameBase Desired file name, without extension (e.g. "Channel_2026-08-11").
++ * @returns Whether recording actually started.
++ * @platform android
++ */
++export declare function startRecording(fileNameBase: string): boolean;
++/**
++ * PATCHED (dpx): stops the active recording (if any), remuxes it into a
++ * real .mp4 (no re-encode, no quality loss), and saves it to the public
++ * Gallery or the user-chosen folder — this takes a moment, hence the Promise.
++ * @returns The content:// URI of the saved video, or null if nothing was recording / it failed.
++ * @platform android
++ */
++export declare function stopRecording(): Promise<{
++    uri: string | null;
++    error: string | null;
++    tracks: string[];
++}>;
++/**
++ * PATCHED (dpx): whether a recording is currently in progress.
++ * @platform android
++ */
++export declare function isRecordingActive(): boolean;
++export type DpxRecordingInfo = {
++    name: string;
++    uri: string;
++    size: number;
++    modifiedAt: number;
++};
++/**
++ * PATCHED (dpx): lists saved recordings from the current save location
++ * (public Gallery, or the user-chosen folder if one is set).
++ * @platform android
++ */
++export declare function listRecordings(): DpxRecordingInfo[];
++/**
++ * PATCHED (dpx): deletes a recording by its content:// URI (as returned by listRecordings()).
++ * @platform android
++ */
++export declare function deleteRecording(uri: string): boolean;
++/**
++ * PATCHED (dpx): shares a recording through Android's native share sheet —
++ * see VideoModule.ts for why expo-sharing can't be used for this.
++ * @platform android
++ */
++export declare function shareRecording(uri: string): void;
+ //# sourceMappingURL=VideoModule.d.ts.map
+\ No newline at end of file
+diff --git a/node_modules/expo-video/build/VideoModule.js b/node_modules/expo-video/build/VideoModule.js
+index 76eb6a4..0f9c805 100644
+--- a/node_modules/expo-video/build/VideoModule.js
++++ b/node_modules/expo-video/build/VideoModule.js
+@@ -41,4 +41,84 @@ export function setVideoCacheSizeAsync(sizeBytes) {
+ export function getCurrentVideoCacheSize() {
+     return NativeVideoModule.getCurrentVideoCacheSize();
+ }
++/**
++ * PATCHED (dpx): whether this device supports recording (Android 10+).
++ * @platform android
++ */
++export function isRecordingSupported() {
++    return NativeVideoModule.isRecordingSupported();
++}
++/**
++ * PATCHED (dpx): whether there's enough free storage to start a new
++ * recording — check this BEFORE calling startRecording() so the UI can show
++ * a clear "not enough storage" message instead of a confusing failure later.
++ * @platform android
++ */
++export function hasEnoughStorageForRecording() {
++    return NativeVideoModule.hasEnoughStorageForRecording();
++}
++/**
++ * PATCHED (dpx): sets the folder recordings are saved into — a SAF tree URI
++ * from expo-file-system's StorageAccessFramework.requestDirectoryPermissionsAsync(),
++ * or null to use the default public Gallery location (Movies/DPX Player).
++ * Call this once on every app boot with your persisted choice (this native
++ * value does not survive a process restart on its own) and again whenever
++ * the user changes it in Settings.
++ * @platform android
++ */
++export function setRecordingFolderUri(uri) {
++    return NativeVideoModule.setRecordingFolderUri(uri);
++}
++/**
++ * PATCHED (dpx): starts recording the currently playing live stream,
++ * reusing the player's own connection (no second connection opened). The
++ * raw stream is captured to a private temp file; call stopRecording() to
++ * finish it into a real .mp4 saved to the Gallery or a custom folder.
++ * @param fileNameBase Desired file name, without extension (e.g. "Channel_2026-08-11").
++ * @returns Whether recording actually started.
++ * @platform android
++ */
++export function startRecording(fileNameBase) {
++    return NativeVideoModule.startRecording(fileNameBase);
++}
++/**
++ * PATCHED (dpx): stops the active recording (if any), remuxes it into a
++ * real .mp4 (no re-encode, no quality loss), and saves it to the public
++ * Gallery or the user-chosen folder — this takes a moment, hence the Promise.
++ * @returns The content:// URI of the saved video, or null if nothing was recording / it failed.
++ * @platform android
++ */
++export function stopRecording() {
++    return NativeVideoModule.stopRecording();
++}
++/**
++ * PATCHED (dpx): whether a recording is currently in progress.
++ * @platform android
++ */
++export function isRecordingActive() {
++    return NativeVideoModule.isRecordingActive();
++}
++/**
++ * PATCHED (dpx): lists saved recordings from the current save location
++ * (public Gallery, or the user-chosen folder if one is set).
++ * @platform android
++ */
++export function listRecordings() {
++    return NativeVideoModule.listRecordings();
++}
++/**
++ * PATCHED (dpx): deletes a recording by its content:// URI (as returned by listRecordings()).
++ * @platform android
++ */
++export function deleteRecording(uri) {
++    return NativeVideoModule.deleteRecording(uri);
++}
++/**
++ * PATCHED (dpx): shares a recording through Android's native share sheet —
++ * see VideoModule.ts for why expo-sharing can't be used for this.
++ * @platform android
++ */
++export function shareRecording(uri) {
++    NativeVideoModule.shareRecording(uri);
++}
+ //# sourceMappingURL=VideoModule.js.map
+\ No newline at end of file
+diff --git a/node_modules/expo-video/build/index.d.ts b/node_modules/expo-video/build/index.d.ts
+index ffd4ef5..0cd80ec 100644
+--- a/node_modules/expo-video/build/index.d.ts
++++ b/node_modules/expo-video/build/index.d.ts
+@@ -1,4 +1,5 @@
+-export { isPictureInPictureSupported, clearVideoCacheAsync, setVideoCacheSizeAsync, getCurrentVideoCacheSize, } from './VideoModule';
++export { isPictureInPictureSupported, clearVideoCacheAsync, setVideoCacheSizeAsync, getCurrentVideoCacheSize, isRecordingSupported, hasEnoughStorageForRecording, setRecordingFolderUri, startRecording, stopRecording, isRecordingActive, listRecordings, deleteRecording, shareRecording, } from './VideoModule';
++export type { DpxRecordingInfo } from './VideoModule';
+ export { VideoView } from './VideoView';
+ export { useVideoPlayer } from './VideoPlayer';
+ export type { VideoContentFit, VideoViewProps, SurfaceType, ButtonOptions, } from './VideoView.types';
+diff --git a/node_modules/expo-video/build/index.js b/node_modules/expo-video/build/index.js
+index 9358210..b84cc5a 100644
+--- a/node_modules/expo-video/build/index.js
++++ b/node_modules/expo-video/build/index.js
+@@ -1,4 +1,4 @@
+-export { isPictureInPictureSupported, clearVideoCacheAsync, setVideoCacheSizeAsync, getCurrentVideoCacheSize, } from './VideoModule';
++export { isPictureInPictureSupported, clearVideoCacheAsync, setVideoCacheSizeAsync, getCurrentVideoCacheSize, isRecordingSupported, hasEnoughStorageForRecording, setRecordingFolderUri, startRecording, stopRecording, isRecordingActive, listRecordings, deleteRecording, shareRecording, } from './VideoModule';
+ export { VideoView } from './VideoView';
+ export { useVideoPlayer } from './VideoPlayer';
+ export { createVideoPlayer } from './VideoPlayer';
+diff --git a/node_modules/expo-video/src/VideoModule.ts b/node_modules/expo-video/src/VideoModule.ts
+index c401420..b829ae1 100644
+--- a/node_modules/expo-video/src/VideoModule.ts
++++ b/node_modules/expo-video/src/VideoModule.ts
+@@ -45,3 +45,107 @@ export function setVideoCacheSizeAsync(sizeBytes: number): Promise<void> {
+ export function getCurrentVideoCacheSize(): number {
+   return NativeVideoModule.getCurrentVideoCacheSize();
+ }
++
++/**
++ * PATCHED (dpx): whether this device supports recording (Android 10+).
++ * @platform android
++ */
++export function isRecordingSupported(): boolean {
++  return NativeVideoModule.isRecordingSupported();
++}
++
++/**
++ * PATCHED (dpx): whether there's enough free storage to start a new
++ * recording — check this BEFORE calling startRecording() so the UI can show
++ * a clear "not enough storage" message instead of a confusing failure later.
++ * @platform android
++ */
++export function hasEnoughStorageForRecording(): boolean {
++  return NativeVideoModule.hasEnoughStorageForRecording();
++}
++
++/**
++ * PATCHED (dpx): sets the folder recordings are saved into — a SAF tree URI
++ * from expo-file-system's StorageAccessFramework.requestDirectoryPermissionsAsync(),
++ * or null to use the default public Gallery location (Movies/DPX Player).
++ * Call this once on every app boot with your persisted choice (this native
++ * value does not survive a process restart on its own) and again whenever
++ * the user changes it in Settings.
++ * @platform android
++ */
++export function setRecordingFolderUri(uri: string | null): void {
++  return NativeVideoModule.setRecordingFolderUri(uri);
++}
++
++/**
++ * PATCHED (dpx): starts recording the currently playing live stream,
++ * reusing the player's own connection (no second connection opened). The
++ * raw stream is captured to a private temp file; call stopRecording() to
++ * finish it into a real .mp4 saved to the Gallery or a custom folder.
++ * @param fileNameBase Desired file name, without extension (e.g. "Channel_2026-08-11").
++ * @returns Whether recording actually started.
++ * @platform android
++ */
++export function startRecording(fileNameBase: string): boolean {
++  return NativeVideoModule.startRecording(fileNameBase);
++}
++
++/**
++ * PATCHED (dpx): stops the active recording (if any), remuxes it into a
++ * real .mp4 (no re-encode, no quality loss), and saves it to the public
++ * Gallery or the user-chosen folder — this takes a moment, hence the Promise.
++ * @returns `{ uri, error, tracks }` — `uri` is the content:// URI of the
++ * saved video (null if nothing was recording or it failed); `error` is a
++ * short diagnostic tag ("remux: <message>" / "save: <message>") when it
++ * failed, null otherwise; `tracks` lists every raw track mime type found in
++ * the recording (e.g. a stream with AC-3 audio that Android's TS demuxer
++ * doesn't expose as a track will show only a video/* entry here) — a
++ * temporary diagnostic for the "recording has no sound" class of report.
++ * @platform android
++ */
++export function stopRecording(): Promise<{ uri: string | null; error: string | null; tracks: string[] }> {
++  return NativeVideoModule.stopRecording();
++}
++
++/**
++ * PATCHED (dpx): whether a recording is currently in progress.
++ * @platform android
++ */
++export function isRecordingActive(): boolean {
++  return NativeVideoModule.isRecordingActive();
++}
++
++export type DpxRecordingInfo = {
++  name: string;
++  uri: string;
++  size: number;
++  modifiedAt: number;
++};
++
++/**
++ * PATCHED (dpx): lists saved recordings from the public Gallery folder (Movies/DPX Player).
++ * @platform android
++ */
++export function listRecordings(): DpxRecordingInfo[] {
++  return NativeVideoModule.listRecordings();
++}
++
++/**
++ * PATCHED (dpx): deletes a recording by its content:// URI (as returned by listRecordings()).
++ * @platform android
++ */
++export function deleteRecording(uri: string): boolean {
++  return NativeVideoModule.deleteRecording(uri);
++}
++
++/**
++ * PATCHED (dpx): shares a recording (by its content:// URI, as returned by
++ * listRecordings()) through Android's native share sheet. Use this instead
++ * of expo-sharing for recordings — expo-sharing only accepts file:// URIs
++ * and throws for the content:// URIs every recording actually has (Gallery
++ * or SAF custom folder).
++ * @platform android
++ */
++export function shareRecording(uri: string): void {
++  NativeVideoModule.shareRecording(uri);
++}
+diff --git a/node_modules/expo-video/src/index.ts b/node_modules/expo-video/src/index.ts
+index 3da4211..c11cc22 100644
+--- a/node_modules/expo-video/src/index.ts
++++ b/node_modules/expo-video/src/index.ts
+@@ -3,7 +3,17 @@ export {
+   clearVideoCacheAsync,
+   setVideoCacheSizeAsync,
+   getCurrentVideoCacheSize,
++  isRecordingSupported,
++  hasEnoughStorageForRecording,
++  setRecordingFolderUri,
++  startRecording,
++  stopRecording,
++  isRecordingActive,
++  listRecordings,
++  deleteRecording,
++  shareRecording,
+ } from './VideoModule';
++export type { DpxRecordingInfo } from './VideoModule';
+ export { VideoView } from './VideoView';
+ export { useVideoPlayer } from './VideoPlayer';
  

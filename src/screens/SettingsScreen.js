@@ -1,13 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, ScrollView, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { StorageAccessFramework } from 'expo-file-system/legacy';
+import { setRecordingFolderUri, isRecordingSupported } from 'expo-video';
 import { COLORS, APP_VERSION } from '../config';
 import { IS_TV } from '../tv';
 import { useI18n, LANGS } from '../i18n';
 import { useDevice } from '../context/DeviceContext';
 import { useBrowse } from '../context/BrowseContext';
 import { usePin } from '../context/PinContext';
+import { RECORDING_FOLDER_KEY } from '../context/PlaybackContext';
 import LivingBackground from '../components/LivingBackground';
 import TVFocusable from '../components/TVFocusable';
 import * as Xtream from '../xtream';
@@ -126,6 +129,42 @@ export default function SettingsScreen({ navigation }) {
     await AsyncStorage.setItem('dpx_format', v);
   }
 
+  // Recording folder — Android only. Uses the Storage Access Framework's
+  // system folder picker via expo-file-system (already a dependency): the
+  // user explicitly grants access to ONE folder they chose themselves, no
+  // storage permission of any kind involved. PlaybackContext.js restores
+  // this same AsyncStorage value into the native side once per app boot.
+  const [recordingFolderUri, setRecordingFolderUriState] = useState(null);
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    AsyncStorage.getItem(RECORDING_FOLDER_KEY).then(setRecordingFolderUriState);
+  }, []);
+
+  function folderLabel(uri) {
+    if (!uri) return t('recordingFolderDefault');
+    try {
+      const decoded = decodeURIComponent(uri);
+      const last = decoded.split('/').filter(Boolean).pop();
+      return last || decoded;
+    } catch (e) {
+      return uri;
+    }
+  }
+
+  async function chooseRecordingFolder() {
+    const res = await StorageAccessFramework.requestDirectoryPermissionsAsync();
+    if (!res.granted) return;
+    await AsyncStorage.setItem(RECORDING_FOLDER_KEY, res.directoryUri);
+    setRecordingFolderUriState(res.directoryUri);
+    try { setRecordingFolderUri(res.directoryUri); } catch (e) {}
+  }
+
+  async function resetRecordingFolder() {
+    await AsyncStorage.removeItem(RECORDING_FOLDER_KEY);
+    setRecordingFolderUriState(null);
+    try { setRecordingFolderUri(null); } catch (e) {}
+  }
+
   async function clearWatchLists() {
     await Store.clearRecent();
     setCleared((c) => ({ ...c, watch: true }));
@@ -218,6 +257,27 @@ export default function SettingsScreen({ navigation }) {
                 btnText={cleared.watch ? `✓ ${t('done')}` : t('execute')} onPress={clearWatchLists} />
               <ActionRow icon="trash-outline" label={t('clearCache')} desc={t('clearCacheDesc')}
                 btnText={cleared.cache ? `✓ ${t('done')}` : t('execute')} onPress={clearCache} />
+              {/* Live recording is Android-only — see LivePlayerScreen.js and
+                  TeeDataSource.kt patched into expo-video. */}
+              {Platform.OS === 'android' ? (
+                <ActionRow icon="albums-outline" label={t('myRecordings')} desc={t('myRecordingsDesc')}
+                  btnText={t('open')} onPress={() => navigation.navigate('Recordings')} />
+              ) : null}
+              {Platform.OS === 'android' && isRecordingSupported() ? (
+                <Row icon="folder-outline" label={t('recordingFolder')} desc={t('recordingFolderDesc')}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                    <Text style={[styles.rowDesc, { flexShrink: 1 }]} numberOfLines={1}>{folderLabel(recordingFolderUri)}</Text>
+                    <TVFocusable style={styles.execBtn} onPress={chooseRecordingFolder}>
+                      <Text style={styles.execText}>{t('chooseFolder')}</Text>
+                    </TVFocusable>
+                    {recordingFolderUri ? (
+                      <TVFocusable style={styles.execBtn} onPress={resetRecordingFolder}>
+                        <Text style={styles.execText}>{t('useDefault')}</Text>
+                      </TVFocusable>
+                    ) : null}
+                  </View>
+                </Row>
+              ) : null}
             </>
           ) : null}
 
@@ -242,6 +302,24 @@ export default function SettingsScreen({ navigation }) {
                 <Text style={styles.aboutPlayer}>PLAYER</Text>
               </View>
               <AboutRow label={t('version')} value={APP_VERSION} />
+              {/* Device diagnostics — deliberately raw, not translated. This
+                  reports what Android itself says about the hardware, so a
+                  rendering problem on one specific box can be diagnosed from
+                  facts instead of assumptions. `uiMode` is
+                  UiModeManager.getCurrentModeType() (Android's authoritative
+                  TV check, and exactly what Platform.isTV reads); a box that
+                  reports "normal" here is telling every app on it that it is
+                  NOT a television, regardless of how it looks. */}
+              <AboutRow
+                label="Device"
+                value={`${Platform.constants?.Manufacturer || '?'} ${Platform.constants?.Model || '?'}`}
+                mono
+              />
+              <AboutRow
+                label="Android / uiMode"
+                value={`API ${Platform.Version} · ${Platform.constants?.uiMode || '?'} · isTV=${String(Platform.isTV === true)} · IS_TV=${String(IS_TV)}`}
+                mono
+              />
               <AboutRow label={t('macAddress')} value={mac || '—'} mono />
               <AboutRow label={t('deviceKey')} value={deviceKey || '—'} mono />
               <AboutRow label={t('status')} value={statusText || '—'} />

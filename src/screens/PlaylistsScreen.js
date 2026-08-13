@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, FlatList, ActivityIndicator, StyleSheet, Linking, BackHandler, useWindowDimensions } from 'react-native';
+import { View, Text, TouchableOpacity, FlatList, ScrollView, ActivityIndicator, StyleSheet, Linking, BackHandler, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -250,7 +250,14 @@ export default function PlaylistsScreen({ route, navigation }) {
         {!lists ? (
           <ActivityIndicator color={COLORS.gold} style={{ marginTop: 30 }} />
         ) : lists.length === 0 ? (
-          <View style={styles.empty}>
+          // ScrollView, not a plain View: the disclaimer box's bottom border
+          // used to get cut off on shorter screens (phone landscape, small
+          // TVs) — this whole block sat in a flex:1 View with no way to
+          // scroll, so anything that didn't fit was simply clipped past the
+          // visible edge instead of reachable. flexGrow (not flex) on the
+          // content container keeps it centered when everything DOES fit,
+          // same as before, while still allowing scroll when it doesn't.
+          <ScrollView contentContainerStyle={styles.empty} showsVerticalScrollIndicator={false}>
             <Ionicons name="tv-outline" size={36} color={COLORS.muted} style={{ marginBottom: 8 }} />
             <Text style={styles.emptyText}>{t('noPlaylists')}</Text>
             <TVFocusable style={styles.btnPrimary} onPress={() => Linking.openURL(portalLoginUrl)} hasTVPreferredFocus>
@@ -266,7 +273,7 @@ export default function PlaylistsScreen({ route, navigation }) {
                 {t('disclaimerBody1')}<Text style={{ fontWeight: '800', color: COLORS.text }}>{t('disclaimerBodyBold')}</Text>{t('disclaimerBody2')}
               </Text>
             </View>
-          </View>
+          </ScrollView>
         ) : (
           <FlatList
             data={lists}
@@ -405,7 +412,11 @@ const styles = StyleSheet.create({
   pillActive: { color: COLORS.gold, backgroundColor: 'rgba(255,192,31,.14)', borderColor: 'rgba(255,192,31,.35)' },
   pillExpired: { color: COLORS.red, backgroundColor: 'rgba(240,82,75,.14)', borderColor: 'rgba(240,82,75,.35)' },
   open: { color: COLORS.gold, fontWeight: '800', fontSize: IS_TV ? 12.5 : 10.5 },
-  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 10 },
+  // flexGrow (not flex) — this is a ScrollView's contentContainerStyle now,
+  // not a plain View's own layout: flexGrow lets it still center content
+  // vertically when everything fits, without breaking the ability to scroll
+  // when it doesn't (a plain flex:1 view fixes height and just clips).
+  empty: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 10, paddingVertical: 20 },
   emptyText: { color: COLORS.muted, textAlign: 'center', marginBottom: 14, lineHeight: 18, fontSize: 13 },
   btnPrimary: { backgroundColor: COLORS.gold, paddingVertical: 10, paddingHorizontal: 20, borderRadius: 10 },
   btnPrimaryText: { color: '#201500', fontWeight: '800', fontSize: 13 },

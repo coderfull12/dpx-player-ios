@@ -8,6 +8,7 @@ import * as Store from '../store';
 import TVFocusable from '../components/TVFocusable';
 import CloseX from '../components/CloseX';
 import LiveVideoView, { IS_VLC } from '../video/LiveVideoView';
+import { startRecording, stopRecording, isRecordingSupported, isRecordingActive, hasEnoughStorageForRecording } from 'expo-video';
 import { IS_TV, useTVChannelZap, useTVSelect } from '../tv';
 import { getSubtitleStyle, getCachedSubtitleStyle, setSubtitleStyle, SIZE_OPTS, BG_OPTS } from '../subtitleStyle';
 
@@ -37,6 +38,16 @@ function qualityFromName(name) {
   if (/\bSD\b/.test(n)) return 'SD';
   if (/\bHD\b|\bHEVC\b/.test(n)) return 'HD';
   return null;
+}
+
+function sanitizeFileName(name) {
+  return (name || 'Recording').replace(/[\\/:*?"<>|]+/g, '_').trim().slice(0, 60) || 'Recording';
+}
+
+function fmtElapsed(totalSecs) {
+  const m = Math.floor(totalSecs / 60);
+  const s = totalSecs % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 /**
@@ -87,6 +98,85 @@ export default function LivePlayerScreen({ navigation }) {
   // effect never re-ran → the original 8s timer kept counting).
   const [uiTick, setUiTick] = useState(0);
   const hideTimer = useRef(null);
+
+  // Live recording — Android only, and only on devices that support it
+  // (Android 10+, see isRecordingSupported()). See TeeDataSource.kt patched
+  // into expo-video: mirrors the player's own connection to a temp file (no
+  // second connection opened, safe even on single-connection subscriptions),
+  // then remuxes to .mp4 and saves to the public Gallery on stop.
+  const [recordingSupported] = useState(() => !IS_VLC && isRecordingSupported());
+  const [recording, setRecording] = useState(false);
+  const [recordSaving, setRecordSaving] = useState(false); // true while the post-stop remux/save is in flight
+  const [recordSecs, setRecordSecs] = useState(0);
+  const [recordMsg, setRecordMsg] = useState(null);
+  const recordTimerRef = useRef(null);
+  const recordMsgTimerRef = useRef(null);
+  // So the unmount/channel-change safety-net effect (below) can always finish
+  // whatever the LATEST toggle started, without stale closures over `recording`.
+  const recordingRef = useRef(false);
+
+  function showRecordMsg(msg) {
+    setRecordMsg(msg);
+    clearTimeout(recordMsgTimerRef.current);
+    recordMsgTimerRef.current = setTimeout(() => setRecordMsg(null), 2800);
+  }
+
+  async function stopRecordingIfActive() {
+    if (!recordingRef.current) return;
+    clearInterval(recordTimerRef.current);
+    recordingRef.current = false;
+    setRecording(false);
+    setRecordSecs(0);
+    setRecordSaving(true);
+    const result = await stopRecording();
+    setRecordSaving(false);
+    // `error`/`tracks` were temporary diagnostics surfaced in the toast
+    // itself while chasing the audio-sync/track bugs (no adb access on most
+    // of the boxes this runs on). Now that those are confirmed fixed, real
+    // users just see a clean saved/failed message — the raw native details
+    // still go to the console for any future debugging.
+    console.log('[DPX record] stopRecording result:', result);
+    showRecordMsg(result?.uri ? t('recordingSaved') : t('recordingFailed'));
+  }
+
+  function toggleRecording() {
+    if (IS_VLC || !recordingSupported || recordSaving) return;
+    if (recording) { stopRecordingIfActive(); return; }
+    if (!hasEnoughStorageForRecording()) { showRecordMsg(t('storageFull')); return; }
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const fileNameBase = `${sanitizeFileName(liveItem?.name)}_${ts}`;
+    const started = startRecording(fileNameBase);
+    if (started) {
+      recordingRef.current = true;
+      setRecording(true);
+      setRecordSecs(0);
+      recordTimerRef.current = setInterval(() => {
+        // Also catches storage filling up MID-recording: the native side
+        // stops writing silently (TeeDataSource.kt) the instant a write
+        // fails, so isRecordingActive() flips to false on its own — this
+        // tick notices that and finalizes right away instead of letting the
+        // timer keep ticking for a recording that's already dead.
+        if (recordingRef.current && !isRecordingActive()) { stopRecordingIfActive(); return; }
+        setRecordSecs((s) => s + 1);
+      }, 1000);
+    } else {
+      showRecordMsg(t('recordingFailed'));
+    }
+  }
+
+  // Never leave a recording dangling: finalize it the moment the channel
+  // changes (so the file isn't a mix of two channels) or this screen unmounts.
+  // Fire-and-forget on purpose — a screen that's gone can't await a promise
+  // to update its own state, but the native side finishes the save regardless.
+  useEffect(() => {
+    return () => {
+      if (recordingRef.current) {
+        clearInterval(recordTimerRef.current);
+        recordingRef.current = false;
+        stopRecording();
+      }
+    };
+  }, [liveItem?.streamId]);
 
   // Android/expo-video track discovery. Skipped on iOS — there the shared
   // expo-video `player` has a null source (VLC does the actual playing), so
@@ -163,7 +253,16 @@ export default function LivePlayerScreen({ navigation }) {
   // takes the track object imperatively.
   function selectAudioTrack(tr) { if (!IS_VLC) player.audioTrack = tr; setCurAudioTrack(tr); setTrackPanel(null); }
   function selectSubtitleTrack(tr) { if (!IS_VLC) player.subtitleTrack = tr; setCurSubtitleTrack(tr); setTrackPanel(null); }
-  function closeKeepPlaying() { navigation.goBack(); }
+  // Guarded by recordSaving: the post-stop remux/transcode is real work (a
+  // few seconds, not instant) — leaving the screen while it's in flight used
+  // to silently swallow the "Recording saved"/"failed" toast, since the
+  // still-running promise would resolve into a component that's already
+  // unmounted. Blocking the leave (with a reminder) instead of racing it is
+  // simpler and more honest than trying to make the toast survive navigation.
+  function closeKeepPlaying() {
+    if (recordSaving) { showRecordMsg(t('recording')); return; }
+    navigation.goBack();
+  }
   function cycleFit() { setFit((f) => (f === 'contain' ? 'cover' : f === 'cover' ? 'fill' : 'contain')); bump(); }
   function openChannelList() { setChannelList(true); }
   function pickChannel(ch) { playLive(ch, liveList); setChannelList(false); bump(); }
@@ -281,6 +380,18 @@ export default function LivePlayerScreen({ navigation }) {
                 <Ionicons name="color-palette-outline" size={18} color="#fff" />
               </TVFocusable>
             ) : null}
+            {/* Live recording — Android only, and only on devices that
+                support it (Android 10+ — see isRecordingSupported()). See
+                TeeDataSource.kt patched into expo-video for why this never
+                costs a 2nd connection. */}
+            {!IS_VLC && recordingSupported ? (
+              <TVFocusable style={styles.fitBtn} onPress={toggleRecording} hitSlop={8}>
+                <Ionicons name={recording ? 'radio-button-on' : 'radio-button-on-outline'} size={15} color={recording ? COLORS.red : '#fff'} style={{ marginRight: 5 }} />
+                <Text style={[styles.fitTxt, recording && { color: COLORS.red }]}>
+                  {recordSaving ? t('recording') : recording ? fmtElapsed(recordSecs) : t('record')}
+                </Text>
+              </TVFocusable>
+            ) : null}
             {/* iOS/VLC always plays Stretch now — no toggle. libVLC's aspect
                 handling only ever applies reliably at player creation, not
                 as a live correction, so "toggle back and forth" was
@@ -321,6 +432,7 @@ export default function LivePlayerScreen({ navigation }) {
               {liveItem?.logo ? <Image source={{ uri: liveItem.logo }} style={styles.chanLogo} resizeMode="contain" /> : <View style={[styles.chanLogo, styles.chanLogoPh]}><Ionicons name="radio-outline" size={15} color="#fff" /></View>}
               <Text style={styles.chanName} numberOfLines={1}>{liveItem ? liveItem.name : ''}</Text>
               <View style={styles.infoRight}>
+                {recording ? <View style={styles.recTag}><Text style={styles.recTagText}>● REC {fmtElapsed(recordSecs)}</Text></View> : null}
                 <View style={styles.playingTag}><Text style={styles.playingText}>● {t('playing')}</Text></View>
                 {q ? <Text style={styles.qualityTag}>{q}</Text> : null}
                 {res ? <Text style={styles.resText}>{res.w}×{res.h}</Text> : null}
@@ -328,6 +440,11 @@ export default function LivePlayerScreen({ navigation }) {
             </View>
           </View>
         </>
+      ) : null}
+      {recordMsg ? (
+        <View style={styles.recToast} pointerEvents="none">
+          <Text style={styles.recToastText}>{recordMsg}</Text>
+        </View>
       ) : null}
 
       {channelList ? (
@@ -535,6 +652,10 @@ const styles = StyleSheet.create({
   playingText: { color: COLORS.green, fontSize: 11, fontWeight: '800', letterSpacing: 0.5 },
   qualityTag: { color: '#201500', backgroundColor: COLORS.gold, fontSize: 11, fontWeight: '900', borderRadius: 5, paddingHorizontal: 7, paddingVertical: 3, overflow: 'hidden' },
   resText: { color: 'rgba(255,255,255,.7)', fontSize: 12, fontWeight: '600' },
+  recTag: { backgroundColor: 'rgba(240,82,75,.18)', borderWidth: 1, borderColor: 'rgba(240,82,75,.5)', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3 },
+  recTagText: { color: COLORS.red, fontSize: 11, fontWeight: '800', letterSpacing: 0.5 },
+  recToast: { position: 'absolute', top: 60, alignSelf: 'center', backgroundColor: 'rgba(20,24,32,.95)', borderWidth: 1, borderColor: 'rgba(255,255,255,.15)', borderRadius: 10, paddingHorizontal: 16, paddingVertical: 10 },
+  recToastText: { color: '#fff', fontSize: 13, fontWeight: '700' },
 
   // Channel list overlay — opened by SELECT/OK (TV) or the ☰ icon (phone).
   chList: {

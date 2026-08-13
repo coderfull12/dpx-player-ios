@@ -203,9 +203,15 @@ export default function LiveVideoView({ player, uri, headers, playing, onError, 
   }
   React.useEffect(() => () => clearTimeout(enforceTrackTimer.current), []);
 
+  // surfaceType="textureView": the default SurfaceView is a separate
+  // OS-composited layer that can "punch through" the normal view hierarchy —
+  // confirmed as the cause of a solid-blue video-surface placeholder color
+  // bleeding through on screens that never mount any VideoView at all (Hub,
+  // Playlists), on top of every other UI element. TextureView composites as
+  // an ordinary view, with none of SurfaceView's z-order/window surprises.
   if (!IS_VLC) {
     return player ? (
-      <VideoView player={player} style={style} contentFit={contentFit} nativeControls={false} subtitleStyle={subtitleStyle} />
+      <VideoView player={player} style={style} contentFit={contentFit} nativeControls={false} subtitleStyle={subtitleStyle} surfaceType="textureView" />
     ) : null;
   }
   if (!uri) return null;
