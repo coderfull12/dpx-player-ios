@@ -47,9 +47,6 @@ const countsKey = (plId) => `dpx_counts_${plId}`;
 // re-rendering Browse for each would be exactly the kind of JS-thread churn
 // that makes the category list stutter while scrolling.
 const COUNTS_RENDER_COALESCE_MS = 400;
-// Delay before flushing the counts map to disk, so a sweep does one write at
-// the end rather than one per category.
-const COUNTS_WRITE_DEBOUNCE_MS = 1500;
 
 async function readCache(key) {
   try {
@@ -83,7 +80,6 @@ export function BrowseProvider({ children }) {
   // `${tab}:${catId}` -> number. Survives restarts (see countsKey) and is what
   // makes totals show up instantly on a cold start.
   const countsRef = useRef({});
-  const countsWriteTimerRef = useRef(null);
   const versionBumpTimerRef = useRef(null);
 
   /** One re-render per burst, not one per category — see COUNTS_RENDER_COALESCE_MS. */
@@ -95,20 +91,28 @@ export function BrowseProvider({ children }) {
     }, COUNTS_RENDER_COALESCE_MS);
   }
 
-  function scheduleCountsWrite() {
-    clearTimeout(countsWriteTimerRef.current);
-    countsWriteTimerRef.current = setTimeout(() => {
-      const plId = plIdRef.current;
-      if (plId != null) writeCache(countsKey(plId), countsRef.current);
-    }, COUNTS_WRITE_DEBOUNCE_MS);
-  }
-
-  /** Record a category's item count, persist it, and schedule a re-render. */
+  /**
+   * Record a category's item count, persist it, and schedule a re-render.
+   *
+   * The write here is DELIBERATELY not debounced or batched, even though the
+   * sweep can call this dozens of times a second. It used to be — one write
+   * 1.5s after the last update in a burst — but the sweep's own updates kept
+   * resetting that timer, so the write only ever fired once the ENTIRE sweep
+   * went quiet. A user who force-stops the app (a hard kill with no chance
+   * for pending JS to run, unlike backgrounding it) before that point lost
+   * every count gathered that session, even ones read straight from disk
+   * moments earlier — which is exactly "totals appear, then vanish again
+   * after a restart". A counts object is a handful of numbers, nothing like
+   * the full channel-list payloads this file also caches, so writing it on
+   * every change is cheap enough that batching bought nothing worth this
+   * risk.
+   */
   function noteCount(tab, catId, n) {
     const key = `${tab}:${catId}`;
     if (countsRef.current[key] === n) return; // nothing changed — no write, no render
     countsRef.current[key] = n;
-    scheduleCountsWrite();
+    const plId = plIdRef.current;
+    if (plId != null) writeCache(countsKey(plId), countsRef.current);
     bumpCatsVersion();
   }
 
@@ -212,7 +216,6 @@ export function BrowseProvider({ children }) {
 
   useEffect(() => () => {
     clearInterval(sweepTimerRef.current);
-    clearTimeout(countsWriteTimerRef.current);
     clearTimeout(versionBumpTimerRef.current);
   }, []);
 
