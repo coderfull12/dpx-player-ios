@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, StyleSheet, Pressable, Image, FlatList, BackHandler, useWindowDimensions } from 'react-native';
+import { View, Text, StyleSheet, Pressable, Image, FlatList, BackHandler, useWindowDimensions, ActivityIndicator, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { COLORS } from '../config';
 import { useI18n } from '../i18n';
@@ -11,6 +11,7 @@ import LiveVideoView, { IS_VLC } from '../video/LiveVideoView';
 import { startRecording, stopRecording, isRecordingSupported, isRecordingActive, hasEnoughStorageForRecording } from 'expo-video';
 import { IS_TV, useTVChannelZap, useTVSelect } from '../tv';
 import { getSubtitleStyle, getCachedSubtitleStyle, setSubtitleStyle, SIZE_OPTS, BG_OPTS } from '../subtitleStyle';
+import { logEvent } from '../utils/diagLog';
 
 const AUTO_HIDE_MS = 8000;
 
@@ -98,6 +99,37 @@ export default function LivePlayerScreen({ navigation }) {
   // effect never re-ran → the original 8s timer kept counting).
   const [uiTick, setUiTick] = useState(0);
   const hideTimer = useRef(null);
+
+  // ANDROID ONLY — mini and fullscreen both attach their own <VideoView> to
+  // the SAME shared expo-video player (see PlaybackContext), and attaching a
+  // player's video output to a surface is exclusive: whichever view binds
+  // last wins, and native teardown of the mini's old surface isn't
+  // synchronized with React's commit (it happens on Android's own view/GL
+  // thread), so there's a real race between the mini's surface releasing and
+  // this screen's surface attaching. When it goes the wrong way, this screen
+  // used to mount its <VideoView> immediately with nothing covering it, so an
+  // unbound TextureView's default (often blue-tinted, uninitialized YUV
+  // buffer) showed directly and stayed stuck, with no error ever firing since
+  // the stream itself never actually failed. A short mount delay here gives
+  // the mini's teardown a safety margin to finish before this screen's
+  // <VideoView> even attaches — turning the race into a guaranteed sequence —
+  // with a spinner covering the gap instead of raw blue. iOS/VLC has no
+  // shared-surface exclusivity problem (LiveVideoView is driven by props on a
+  // mounted component, not a shared native player object), so this is skipped
+  // entirely there — `videoReady` starts true and never changes.
+  const [videoReady, setVideoReady] = useState(IS_VLC || Platform.OS !== 'android');
+  useEffect(() => {
+    logEvent('fullscreen', 'LivePlayerScreen mounted', { channel: liveItem?.name });
+    if (IS_VLC || Platform.OS !== 'android') return;
+    setVideoReady(false);
+    logEvent('fullscreen', 'videoReady delay started (220ms safety margin before attaching surface)');
+    const timer = setTimeout(() => {
+      setVideoReady(true);
+      logEvent('fullscreen', 'videoReady delay finished — attaching fullscreen VideoView now');
+    }, 220);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Live recording — Android only, and only on devices that support it
   // (Android 10+, see isRecordingSupported()). See TeeDataSource.kt patched
@@ -311,19 +343,28 @@ export default function LivePlayerScreen({ navigation }) {
 
   return (
     <View style={styles.wrap}>
-      <LiveVideoView
-        player={player}
-        uri={liveUri}
-        headers={liveHeaders}
-        playing={livePlaying}
-        onError={reportLiveError}
-        onLoad={onVlcLiveLoad}
-        audioTrackId={curAudioTrack ? curAudioTrack.id : undefined}
-        subtitleTrackId={curSubtitleTrack ? curSubtitleTrack.id : -1}
-        style={StyleSheet.absoluteFill}
-        contentFit={fit}
-        subtitleStyle={subStyle}
-      />
+      {videoReady ? (
+        <LiveVideoView
+          player={player}
+          uri={liveUri}
+          headers={liveHeaders}
+          playing={livePlaying}
+          onError={reportLiveError}
+          onLoad={onVlcLiveLoad}
+          audioTrackId={curAudioTrack ? curAudioTrack.id : undefined}
+          subtitleTrackId={curSubtitleTrack ? curSubtitleTrack.id : -1}
+          style={StyleSheet.absoluteFill}
+          contentFit={fit}
+          subtitleStyle={subStyle}
+        />
+      ) : (
+        // ANDROID ONLY — see the videoReady effect above. Covers the mini→
+        // fullscreen surface-handoff race with a spinner instead of letting
+        // an unbound TextureView's raw (often blue-tinted) buffer show.
+        <View style={[StyleSheet.absoluteFill, styles.videoHandoffOverlay]}>
+          <ActivityIndicator size="large" color={COLORS.gold} />
+        </View>
+      )}
 
       {/* Every fallback container (see PlaybackContext's retry chain) failed
           for this channel — say so instead of leaving a frozen/black frame,
@@ -580,6 +621,7 @@ function fitLabel(fit, t) {
 
 const styles = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: '#000' },
+  videoHandoffOverlay: { backgroundColor: '#000', alignItems: 'center', justifyContent: 'center' },
 
   // position:absolute + explicit width/height (not just absoluteFillObject)
   // is deliberate: on some Android TV boxes a flex:1 ancestor sitting behind

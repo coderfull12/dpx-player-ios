@@ -25,7 +25,7 @@
           "NSAllowsArbitraryLoads": true
         },
         "ITSAppUsesNonExemptEncryption": false,
-        "NSLocalNetworkUsageDescription": "DPX PLAYER uses the network to stream your IPTV channels and video content."
+        "NSLocalNetworkUsageDescription": "DPX PLAYER uses the network to stream your personal playlist and video content."
       }
     },
     "android": {
@@ -36,7 +36,7 @@
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "versionCode": 21
+      "versionCode": 26
     },
     "web": {
       "favicon": "./assets/favicon.png"

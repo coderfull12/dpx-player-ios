@@ -15,6 +15,7 @@ import LiveVideoView, { IS_VLC } from '../video/LiveVideoView';
 import { IS_TV } from '../tv';
 import * as Store from '../store';
 import * as Xtream from '../xtream';
+import { logEvent } from '../utils/diagLog';
 
 const FAVS = '__favs__';
 const RECENT = '__recent__';
@@ -533,7 +534,9 @@ export default function BrowseScreen({ route, navigation }) {
    * timing to get right, and it reads the same on a remote and a phone.
    */
   async function handleChannelPress(it) {
-    if (liveItem && Store.idOf(liveItem) === Store.idOf(it)) {
+    const alreadyActive = liveItem && Store.idOf(liveItem) === Store.idOf(it);
+    logEvent('fullscreen', 'channel pressed: ' + it?.name, { alreadyActive: !!alreadyActive });
+    if (alreadyActive) {
       goFullscreen();
       return;
     }
@@ -548,7 +551,11 @@ export default function BrowseScreen({ route, navigation }) {
   // fullscreen). miniSuspended unmounts the mini in the SAME commit as the
   // navigate call; it resets when this screen regains focus.
   const [miniSuspended, setMiniSuspended] = useState(false);
-  useEffect(() => { if (isFocused) setMiniSuspended(false); }, [isFocused]);
+  useEffect(() => { if (isFocused) { setMiniSuspended(false); logEvent('fullscreen', 'mini player resumed (screen refocused)'); } }, [isFocused]);
+  // Fires the render AFTER miniSuspended actually flips true — the closest
+  // JS-visible signal to "the mini <VideoView> has unmounted", since React
+  // doesn't expose a callback for a native view actually tearing down.
+  useEffect(() => { if (miniSuspended) logEvent('fullscreen', 'mini player suspended (unmounting)'); }, [miniSuspended]);
 
   // Was `if (IS_VLC) setMiniSuspended(true)` — reasoned as an iOS-only fix
   // (VLC's separate-connection-per-view problem), but the mini and fullscreen
@@ -562,6 +569,7 @@ export default function BrowseScreen({ route, navigation }) {
   // immediate (same-commit, not waiting on isFocused) suspend on both
   // platforms, just for different underlying reasons.
   function goFullscreen() {
+    logEvent('fullscreen', 'goFullscreen: suspending mini + navigating');
     setMiniSuspended(true);
     navigation.navigate('LivePlayer');
   }

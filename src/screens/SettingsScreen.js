@@ -13,6 +13,7 @@ import { usePin } from '../context/PinContext';
 import { RECORDING_FOLDER_KEY } from '../context/PlaybackContext';
 import LivingBackground from '../components/LivingBackground';
 import TVFocusable from '../components/TVFocusable';
+import DiagLogViewer from '../components/DiagLogViewer';
 import * as Xtream from '../xtream';
 import * as Store from '../store';
 import { getParentalPin, setParentalPin } from '../parental';
@@ -112,6 +113,10 @@ export default function SettingsScreen({ navigation }) {
   // Android TV (the same bug class fixed everywhere else in the app).
   const [pinMsg, setPinMsg] = useState(null); // { text, ok }
   const pinMsgTimer = useRef(null);
+  // TV's way into the diagnostic log (see App.js's DiagFab for the phone
+  // equivalent) — a normal focusable row, not a floating overlay, so it
+  // can't interfere with any screen's D-pad focus flow.
+  const [showDiag, setShowDiag] = useState(false);
 
   function showPinMsg(text, ok) {
     setPinMsg({ text, ok });
@@ -302,33 +307,18 @@ export default function SettingsScreen({ navigation }) {
                 <Text style={styles.aboutPlayer}>PLAYER</Text>
               </View>
               <AboutRow label={t('version')} value={APP_VERSION} />
-              {/* Device diagnostics — deliberately raw, not translated. This
-                  reports what Android itself says about the hardware, so a
-                  rendering problem on one specific box can be diagnosed from
-                  facts instead of assumptions. `uiMode` is
-                  UiModeManager.getCurrentModeType() (Android's authoritative
-                  TV check, and exactly what Platform.isTV reads); a box that
-                  reports "normal" here is telling every app on it that it is
-                  NOT a television, regardless of how it looks. */}
-              <AboutRow
-                label="Device"
-                value={`${Platform.constants?.Manufacturer || '?'} ${Platform.constants?.Model || '?'}`}
-                mono
-              />
-              <AboutRow
-                label="Android / uiMode"
-                value={`API ${Platform.Version} · ${Platform.constants?.uiMode || '?'} · isTV=${String(Platform.isTV === true)} · IS_TV=${String(IS_TV)}`}
-                mono
-              />
               <AboutRow label={t('macAddress')} value={mac || '—'} mono />
               <AboutRow label={t('deviceKey')} value={deviceKey || '—'} mono />
               <AboutRow label={t('status')} value={statusText || '—'} />
               <AboutRow label={t('portalUrl')} value={`${portal}/portal`} mono />
+              <ActionRow icon="bug-outline" label="Diagnostics" desc="View recent app activity — useful if something looks wrong"
+                btnText="Open" onPress={() => setShowDiag(true)} />
             </View>
           ) : null}
           </View>
         </ScrollView>
       </View>
+      <DiagLogViewer visible={showDiag} onClose={() => setShowDiag(false)} />
     </View>
   );
 }

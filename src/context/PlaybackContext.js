@@ -6,6 +6,7 @@ import * as Store from '../store';
 import * as Xtream from '../xtream';
 import { USER_AGENT } from '../config';
 import { IS_VLC } from '../video/LiveVideoView';
+import { logEvent } from '../utils/diagLog';
 
 // Same key SettingsScreen.js writes to when the user picks a custom folder.
 export const RECORDING_FOLDER_KEY = 'dpx_recording_folder_uri';
@@ -132,6 +133,7 @@ export function PlaybackProvider({ children }) {
     const willSkip = sameChannel && !playError && (!IS_VLC || liveLoadedRef.current);
     console.log('[DPX live] playLive', item.name, 'sameChannel=', sameChannel, 'playError=', playError,
       'liveLoaded=', liveLoadedRef.current, '=> willSkip=', willSkip);
+    logEvent('live', 'playLive: ' + item.name, { sameChannel, playError, willSkip });
     if (willSkip) return;
     setPlayError(false);
     liveLoadedRef.current = false;
@@ -165,6 +167,7 @@ export function PlaybackProvider({ children }) {
     const sub = player.addListener('statusChange', ({ status }) => {
       if (status !== 'error') return;
       const item = liveItemRef.current;
+      logEvent('live', 'player statusChange: error', { channel: item?.name });
       if (!item?.streamId) return;
       const retry = retryRef.current;
       if (retry.streamId !== item.streamId) return; // stale event from a channel we've already left
@@ -180,6 +183,7 @@ export function PlaybackProvider({ children }) {
   function reportLiveError() {
     const item = liveItemRef.current;
     console.log('[DPX live] reportLiveError fired for', item?.name);
+    logEvent('live', 'reportLiveError fired', { channel: item?.name });
     if (!item?.streamId) return;
     const retry = retryRef.current;
     if (retry.streamId !== item.streamId) return; // stale event from a channel we've already left

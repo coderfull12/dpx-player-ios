@@ -1,10 +1,13 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
 import { activateKeepAwakeAsync } from 'expo-keep-awake';
 import TVFocusable from './src/components/TVFocusable';
 import BootSplash from './src/components/BootSplash';
+import ErrorBoundary from './src/components/ErrorBoundary';
+import DiagLogViewer from './src/components/DiagLogViewer';
+import { loadPersistedLog, logEvent } from './src/utils/diagLog';
 import { NavigationContainer, DarkTheme } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 
@@ -110,6 +113,69 @@ function RootGate() {
   return <LockedScreen />;
 }
 
+/**
+ * Catches JS errors thrown OUTSIDE React's render (async callbacks, event
+ * handlers, timers) — ErrorBoundary below only sees render-time errors, so
+ * neither one alone covers both cases. Shows the same DiagLogViewer report
+ * a real user can screenshot, instead of relying on adb/Metro access nobody
+ * outside the dev machine has.
+ *
+ * Deliberately still forwards to the previous handler in __DEV__ so Metro's
+ * own redbox isn't silently swallowed during development; in production
+ * (what testers actually run) this handler fully takes over instead of
+ * letting the default fatal-error behavior kill the app.
+ */
+function GlobalErrorCatcher({ children }) {
+  const [fatalError, setFatalError] = useState(null);
+
+  useEffect(() => {
+    const g = global.ErrorUtils;
+    if (!g) return;
+    const prevHandler = g.getGlobalHandler ? g.getGlobalHandler() : null;
+    g.setGlobalHandler((error, isFatal) => {
+      logEvent('crash', error?.message || String(error), {
+        isFatal: !!isFatal,
+        stack: (error?.stack || '').slice(0, 800),
+      });
+      setFatalError(error);
+      if (__DEV__ && prevHandler) prevHandler(error, isFatal);
+    });
+    return () => { if (prevHandler) g.setGlobalHandler(prevHandler); };
+  }, []);
+
+  if (fatalError) {
+    return <DiagLogViewer visible fatalError={fatalError} onClose={() => setFatalError(null)} />;
+  }
+  return children;
+}
+
+// Phone only — a small always-reachable corner button to open the
+// diagnostic log on demand (e.g. right after seeing the blue-screen glitch).
+// NOT rendered on TV: a floating element outside the screens' own D-pad
+// focus flow would compete with their carefully-ordered nextFocusUp/Left
+// wiring (see BrowseScreen), so TV instead reaches this from a normal
+// focusable row in Settings > About > Diagnostics.
+function DiagFab() {
+  const [open, setOpen] = useState(false);
+  if (IS_TV) return null;
+  return (
+    <>
+      <TouchableOpacity style={diagFabStyles.fab} onPress={() => setOpen(true)} activeOpacity={0.7}>
+        <Text style={diagFabStyles.fabText}>🐞</Text>
+      </TouchableOpacity>
+      <DiagLogViewer visible={open} onClose={() => setOpen(false)} />
+    </>
+  );
+}
+
+const diagFabStyles = StyleSheet.create({
+  fab: {
+    position: 'absolute', right: 10, bottom: 10, width: 30, height: 30, borderRadius: 15,
+    backgroundColor: 'rgba(0,0,0,.35)', alignItems: 'center', justifyContent: 'center', zIndex: 999,
+  },
+  fabText: { fontSize: 14 },
+});
+
 export default function App() {
   // Android nav bar is hidden via the expo-navigation-bar config plugin
   // (app.json) instead of imperative calls here — setVisibilityAsync/
@@ -127,17 +193,28 @@ export default function App() {
   // min) and can kill the app outright. Gated to IS_TV only; a phone should
   // keep its normal screen-timeout behavior.
   useEffect(() => { if (IS_TV) activateKeepAwakeAsync(); }, []);
+
+  useEffect(() => {
+    loadPersistedLog();
+    logEvent('app', 'App started', { platform: IS_TV ? 'tv' : 'phone' });
+  }, []);
+
   return (
-    <I18nProvider>
-      <PinProvider>
-        <DeviceProvider>
-          <NavigationContainer theme={navTheme}>
-            <RootGate />
-          </NavigationContainer>
-          <StatusBar hidden />
-        </DeviceProvider>
-      </PinProvider>
-    </I18nProvider>
+    <ErrorBoundary>
+      <GlobalErrorCatcher>
+        <I18nProvider>
+          <PinProvider>
+            <DeviceProvider>
+              <NavigationContainer theme={navTheme}>
+                <RootGate />
+              </NavigationContainer>
+              <StatusBar hidden />
+              <DiagFab />
+            </DeviceProvider>
+          </PinProvider>
+        </I18nProvider>
+      </GlobalErrorCatcher>
+    </ErrorBoundary>
   );
 }
 
