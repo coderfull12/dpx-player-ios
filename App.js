@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
-import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { View, Text, StyleSheet } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
 import { activateKeepAwakeAsync } from 'expo-keep-awake';
 import TVFocusable from './src/components/TVFocusable';
@@ -149,33 +149,6 @@ function GlobalErrorCatcher({ children }) {
   return children;
 }
 
-// Phone only — a small always-reachable corner button to open the
-// diagnostic log on demand (e.g. right after seeing the blue-screen glitch).
-// NOT rendered on TV: a floating element outside the screens' own D-pad
-// focus flow would compete with their carefully-ordered nextFocusUp/Left
-// wiring (see BrowseScreen), so TV instead reaches this from a normal
-// focusable row in Settings > About > Diagnostics.
-function DiagFab() {
-  const [open, setOpen] = useState(false);
-  if (IS_TV) return null;
-  return (
-    <>
-      <TouchableOpacity style={diagFabStyles.fab} onPress={() => setOpen(true)} activeOpacity={0.7}>
-        <Text style={diagFabStyles.fabText}>🐞</Text>
-      </TouchableOpacity>
-      <DiagLogViewer visible={open} onClose={() => setOpen(false)} />
-    </>
-  );
-}
-
-const diagFabStyles = StyleSheet.create({
-  fab: {
-    position: 'absolute', right: 10, bottom: 10, width: 30, height: 30, borderRadius: 15,
-    backgroundColor: 'rgba(0,0,0,.35)', alignItems: 'center', justifyContent: 'center', zIndex: 999,
-  },
-  fabText: { fontSize: 14 },
-});
-
 export default function App() {
   // Android nav bar is hidden via the expo-navigation-bar config plugin
   // (app.json) instead of imperative calls here — setVisibilityAsync/
@@ -209,7 +182,6 @@ export default function App() {
                 <RootGate />
               </NavigationContainer>
               <StatusBar hidden />
-              <DiagFab />
             </DeviceProvider>
           </PinProvider>
         </I18nProvider>
