@@ -36,6 +36,7 @@
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
+      "permissions": ["READ_MEDIA_VIDEO", "READ_EXTERNAL_STORAGE"],
       "versionCode": 30
     },
     "web": {

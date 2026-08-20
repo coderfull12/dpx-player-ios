@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
-import { View, Text, StyleSheet } from 'react-native';
+import { View, Text, StyleSheet, Platform, PermissionsAndroid } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
 import { activateKeepAwakeAsync } from 'expo-keep-awake';
 import TVFocusable from './src/components/TVFocusable';
@@ -149,6 +149,32 @@ function GlobalErrorCatcher({ children }) {
   return children;
 }
 
+// Android only. expo-video's native recording/Gallery-save pipeline needs
+// the "Files and media" runtime permission (READ_MEDIA_VIDEO on API 33+,
+// READ_EXTERNAL_STORAGE on older devices) — declared in app.json but never
+// actually requested anywhere, so on Android 6+ it just sat permanently
+// denied unless a user manually found it in system Settings themselves.
+// Confirmed as the real cause of the mini->fullscreen "blue screen" bug on
+// at least one Android TV box: granting it by hand fixed the bug instantly,
+// on a build that otherwise already had every other known mitigation for
+// that race condition. Requested here, at app startup, so the OS prompt (or
+// silent grant, on TV where prompts don't reliably render) happens on the
+// Hub/loading screen — long before the user could ever reach fullscreen —
+// instead of the app silently depending on a permission it never asked for.
+async function requestMediaPermission() {
+  if (Platform.OS !== 'android') return;
+  try {
+    const perm = Number(Platform.Version) >= 33
+      ? PermissionsAndroid.PERMISSIONS.READ_MEDIA_VIDEO
+      : PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE;
+    if (!perm) return;
+    const result = await PermissionsAndroid.request(perm);
+    logEvent('app', 'Media permission requested', { result });
+  } catch (e) {
+    logEvent('app', 'Media permission request failed', { error: String(e) });
+  }
+}
+
 export default function App() {
   // Android nav bar is hidden via the expo-navigation-bar config plugin
   // (app.json) instead of imperative calls here — setVisibilityAsync/
@@ -170,6 +196,7 @@ export default function App() {
   useEffect(() => {
     loadPersistedLog();
     logEvent('app', 'App started', { platform: IS_TV ? 'tv' : 'phone' });
+    requestMediaPermission();
   }, []);
 
   return (
