@@ -154,11 +154,11 @@ const ChannelRow = React.memo(function ChannelRow({ item, active, isFav, onPress
   );
 });
 
-const PosterTile = React.memo(function PosterTile({ item, isFav, onPress, onLongPress, autoFocus, nextFocusLeft, nextFocusUp }) {
+const PosterTile = React.memo(function PosterTile({ item, isFav, onPress, onLongPress, autoFocus, nextFocusLeft, nextFocusUp, innerRef }) {
   return (
     // delayLongPress must match ChannelRow's 1000ms — without it, posters used
     // RN's 500ms default and a slightly slow tap was toggling favorites.
-    <TVFocusable style={styles.poster} onPress={() => onPress(item)} onLongPress={() => onLongPress(item)} delayLongPress={1000} hasTVPreferredFocus={autoFocus} nextFocusLeft={nextFocusLeft} nextFocusUp={nextFocusUp}>
+    <TVFocusable innerRef={innerRef} style={styles.poster} onPress={() => onPress(item)} onLongPress={() => onLongPress(item)} delayLongPress={1000} hasTVPreferredFocus={autoFocus} nextFocusLeft={nextFocusLeft} nextFocusUp={nextFocusUp}>
       {item.logo
         ? <Image source={{ uri: item.logo }} style={styles.posterImg} resizeMethod="resize" fadeDuration={0} />
         : <View style={[styles.posterImg, styles.logoPh]}><Ionicons name="film-outline" size={22} color={COLORS.muted} /></View>}
@@ -182,6 +182,23 @@ export default function BrowseScreen({ route, navigation }) {
   const [search, setSearch] = useState('');
   const [searchItems, setSearchItems] = useState(null); // null = not searching
   const [searching, setSearching] = useState(false);
+  // TV only. Tracks whether the search box currently has focus/the keyboard
+  // is up, so the content grids below (ChannelRow/PosterTile) know to
+  // suppress their own "focus row 0 on mount" behavior — without this,
+  // hasTVPreferredFocus fired the instant the FIRST streamed-in search match
+  // mounted (searchItems starts at [] and fills in via onMatches), silently
+  // yanking D-pad focus out from under the still-open keyboard mid-typing.
+  const [isSearchFocused, setIsSearchFocused] = useState(false);
+  const searchInputRef = useRef(null);
+  // Native node of the first result row — captured the same way
+  // activeChanNode/activeChipNode are above, so onSearchSubmit can
+  // imperatively push focus onto it via ViewCommands.requestTVFocus.
+  // Needed because hasTVPreferredFocus only fires at MOUNT time (see the
+  // comment on activeChanNode) — flipping isSearchFocused back to false
+  // after the keyboard closes does NOT retroactively focus an
+  // already-mounted row 0 on its own.
+  const [firstResultNode, setFirstResultNode] = useState(null);
+  const firstResultCb = useCallback((n) => { if (n) setFirstResultNode(n); }, []);
   const [favIds, setFavIds] = useState(new Set());
   const [favItems, setFavItems] = useState([]);
   const [recentItems, setRecentItems] = useState([]);
@@ -468,6 +485,22 @@ export default function BrowseScreen({ route, navigation }) {
     }, 350);
   }
 
+  // Fires on the keyboard's own Enter/Search/Done key. Previously nothing
+  // handled this at all (no ref, no onSubmitEditing, no Keyboard import
+  // anywhere in the app) — pressing it did nothing, and the only way the
+  // keyboard ever closed was Android's own unrelated OS default of
+  // dismissing the IME on a hardware BACK press. Explicitly blurring here
+  // closes the keyboard on purpose, and the imperative requestTVFocus push
+  // is required because hasTVPreferredFocus won't retroactively focus row 0
+  // once it flips true after being suppressed — see firstResultNode above.
+  function onSearchSubmit() {
+    searchInputRef.current?.blur();
+    // items.length guard: without it, submitting before any results have
+    // streamed in (or after a search that matched nothing) could push focus
+    // onto a stale node left over from a previous, now-unmounted list.
+    if (IS_TV && firstResultNode && items.length > 0) ViewCommands.requestTVFocus(firstResultNode);
+  }
+
   const items = useMemo(() => {
     let list;
     if (searchItems !== null) list = searchItems;
@@ -634,11 +667,16 @@ export default function BrowseScreen({ route, navigation }) {
         <View style={styles.searchWrap}>
           <Ionicons name="search-outline" size={13} color={COLORS.muted} style={styles.searchIco} />
           <TextInput
+            ref={searchInputRef}
             style={styles.search}
             placeholder={t('searchPlaceholder')}
             placeholderTextColor={COLORS.muted}
             value={search}
             onChangeText={onSearchChange}
+            onFocus={() => setIsSearchFocused(true)}
+            onBlur={() => setIsSearchFocused(false)}
+            onSubmitEditing={onSearchSubmit}
+            returnKeyType="search"
           />
         </View>
       </View>
@@ -773,9 +811,10 @@ export default function BrowseScreen({ route, navigation }) {
                     // category chips above. Falls back to index 0 whenever
                     // the playing channel isn't in THIS list — either
                     // nothing's playing yet, or you're viewing a different
-                    // category than what's currently on.
-                    autoFocus={active || (!liveItemInThisList && index === 0)}
-                    innerRef={IS_TV && active ? activeChanCb : undefined}
+                    // category than what's currently on. Suppressed entirely
+                    // while the search box has focus — see isSearchFocused.
+                    autoFocus={!isSearchFocused && (active || (!liveItemInThisList && index === 0))}
+                    innerRef={IS_TV && active ? activeChanCb : (IS_TV && index === 0 ? firstResultCb : undefined)}
                     nextFocusLeft={catFocusHandle}
                     nextFocusUp={index === 0 ? tabFocusHandle : undefined}
                   />
@@ -814,7 +853,10 @@ export default function BrowseScreen({ route, navigation }) {
                   isFav={favIds.has(Store.idOf(item))}
                   onPress={onItemPress}
                   onLongPress={onItemLongPress}
-                  autoFocus={index === 0}
+                  // Suppressed while the search box has focus — see
+                  // isSearchFocused above.
+                  autoFocus={index === 0 && !isSearchFocused}
+                  innerRef={IS_TV && index === 0 ? firstResultCb : undefined}
                   // Only the FIRST column routes LEFT to the category chip —
                   // on inner columns LEFT must keep moving within the grid.
                   nextFocusLeft={index % 6 === 0 ? catFocusHandle : undefined}
