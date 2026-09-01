@@ -9,6 +9,7 @@ import TVFocusable from '../components/TVFocusable';
 import CloseX from '../components/CloseX';
 import LiveVideoView, { IS_VLC } from '../video/LiveVideoView';
 import { startRecording, stopRecording, isRecordingSupported, isRecordingActive, hasEnoughStorageForRecording } from 'expo-video';
+import { useKeepAwake } from 'expo-keep-awake';
 import { IS_TV, useTVChannelZap, useTVSelect } from '../tv';
 import { getSubtitleStyle, getCachedSubtitleStyle, setSubtitleStyle, SIZE_OPTS, BG_OPTS } from '../subtitleStyle';
 import { logEvent } from '../utils/diagLog';
@@ -73,6 +74,13 @@ export default function LivePlayerScreen({ navigation }) {
   const { t } = useI18n();
   const { player, liveUri, liveHeaders, livePlaying, reportLiveError, reportLiveLoaded, liveItem, liveList, playError, playLive } = usePlayback();
   const { width: winW, height: winH } = useWindowDimensions();
+  // Phones have no equivalent of App.js's IS_TV-gated keep-awake — the
+  // normal OS screen-timeout (whatever the user set, e.g. 15 min on a
+  // Galaxy) applies everywhere by default, including here, where the user
+  // is actively watching but never touching the screen for long stretches.
+  // Locked to a distinct tag so leaving this screen only releases THIS
+  // lock, not App.js's separate always-on TV lock.
+  useKeepAwake('dpx-live-player');
 
   const [showControls, setShowControls] = useState(true);
   const [audioTracks, setAudioTracks] = useState([]);

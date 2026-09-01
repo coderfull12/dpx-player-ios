@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { View, Text, StyleSheet, ActivityIndicator, Pressable, ScrollView, Image, useWindowDimensions, BackHandler } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useVideoPlayer, VideoView } from 'expo-video';
+import { useKeepAwake } from 'expo-keep-awake';
 import { VLCPlayer } from 'react-native-vlc-media-player';
 import { COLORS, USER_AGENT } from '../config';
 import { useI18n } from '../i18n';
@@ -57,6 +58,13 @@ export default function PlayerScreen({ route, navigation }) {
   } = route.params;
   const { t } = useI18n();
   const { width: winW, height: winH } = useWindowDimensions();
+  // Phones have no equivalent of App.js's IS_TV-gated keep-awake — the
+  // normal OS screen-timeout (whatever the user set, e.g. 15 min on a
+  // Galaxy) applies everywhere by default, including here, where the user
+  // is actively watching but never touching the screen for long stretches.
+  // Locked to a distinct tag so leaving this screen only releases THIS
+  // lock, not App.js's separate always-on TV lock.
+  useKeepAwake('dpx-vod-player');
   const isLive = kind === 'live';
   const nextEp = kind === 'episode' && seriesEpisodes && seriesEpIndex != null
     ? (seriesEpisodes[seriesEpIndex + 1] || null)
