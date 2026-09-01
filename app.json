@@ -40,7 +40,7 @@
         "READ_MEDIA_VIDEO",
         "READ_EXTERNAL_STORAGE"
       ],
-      "versionCode": 34
+      "versionCode": 36
     },
     "web": {
       "favicon": "./assets/favicon.png"
